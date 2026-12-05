@@ -22,11 +22,7 @@ A "1 GB" VPS reports about 950 MB, so the minimum is set below 1 GB. Below it, t
 1. Step 00 reads the memory and picks the profile from the table above.
 2. You may ask for a smaller profile than the memory allows (the answer `profile` in the answers file). A larger one is refused.
 3. The result is recorded in `/var/lib/firstboot/facts.json`, and every later step reads it from there.
-4. `firstboot profile show` lists the three profiles and warns when the machine suits another one. `firstboot profile set <profile>` shows what would be re-tuned, asks first, refuses a profile that is too big for the memory (unless `--force`) and saves the choice in `/etc/firstboot/profile.json`.
-
-<Aside type="caution" title="Known limitation of profile set">
-`firstboot profile` and `firstboot doctor --memory` read `/etc/firstboot/profile.json`, or the answers file, and fall back to `standard`. The installer's steps read `/var/lib/firstboot/facts.json`. On a server installed by `firstboot setup`, the commands can therefore show `standard` for a `lite` machine until `profile set` has been run once, and a `profile set` is not yet picked up by the steps. Check the profile in `facts.json` if the budgets in `doctor --memory` look wrong.
-</Aside>
+4. `firstboot profile show` prints the current profile, where it comes from, and warns when the machine suits another one. `firstboot profile set <profile>` shows what would be re-tuned per component, asks first, refuses (exit code 4) a profile that is too big for the memory, and saves the choice in `/etc/firstboot/profile.json`. That file wins over the answers file, `facts.json` and the detected memory, for the command line and for the steps alike. Run `firstboot setup` again to re-tune the components.
 
 ## What each profile sets
 
@@ -34,7 +30,7 @@ These are the values in the code today.
 
 | Setting | `lite` | `standard` | `full` |
 |---|---:|---:|---:|
-| CrowdSec engine: `GOMEMLIMIT` | 80 MiB | 160 MiB | 256 MiB |
+| CrowdSec engine: `GOMEMLIMIT` | 64 MiB | 160 MiB | 256 MiB |
 | CrowdSec engine: `MemoryHigh` / `MemoryMax` | 192M / 256M | 256M / 384M | 384M / 512M |
 | CrowdSec bouncer: `GOMEMLIMIT` / `MemoryMax` | 32 MiB / 64M | 48 MiB / 96M | 64 MiB / 128M |
 | CrowdSec database flush (`max_age`, `max_items`) | 3d, 2000 | 7d, 5000 | 14d, 10000 |
@@ -106,7 +102,7 @@ ADR 0001's budget for a real 1 GB machine, with the measured numbers and an esti
 The ADR budgets the engine and the bouncer together at **100 MB idle and 200 MB at the peak of a scan** on `lite`. Applications of 150 MB or more each would not leave room for the scan peak. Memory over days (the decisions database, hub updates) was not measured.
 
 <Aside type="note" title="Where the code differs from the measured configuration">
-ADR 0001 recommends `GOMEMLIMIT=64MiB`, `MALLOC_ARENA_MAX=1` on both services, a 16 MiB limit on the bouncer, and `http-cve` on every profile. The installer today sets an 80 MiB limit, no `MALLOC_ARENA_MAX`, a 32 MiB limit on the bouncer, and leaves `http-cve` out of `lite`. The code's idle ceiling (230 MB) and the budget `doctor --memory` uses for CrowdSec on `lite` (80 MiB) are also not the ADR's 100 MB. The measured configuration is the target; the table above is what ships. See [Decisions and measurements](/FirstBoot/project/decisions/).
+ADR 0001 recommends `GOMEMLIMIT=64MiB` and `MALLOC_ARENA_MAX=1` on both services, a 16 MiB limit on the bouncer, and `http-cve` on every profile. The installer now sets `GOMEMLIMIT=64MiB` on the `lite` engine and `MALLOC_ARENA_MAX=1` on both services. It still sets a 32 MiB limit on the bouncer and leaves `http-cve` out of `lite`. The code's idle ceiling (230 MB) and the budget `doctor --memory` uses for CrowdSec on `lite` (80 MiB) are also not the ADR's 100 MB. The measured configuration is the target; the table above is what ships. See [Decisions and measurements](/FirstBoot/project/decisions/).
 </Aside>
 
 ## Tuning keys

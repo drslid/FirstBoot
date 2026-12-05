@@ -137,7 +137,7 @@ enum Cmd2 {
         name: String,
         service: Option<String>,
     },
-    /// Follow an image tag: deploy each new image after a health check
+    /// Follow an image tag: `--check` deploys a newer image after a health check (nothing runs it by itself yet)
     Follow {
         name: String,
         /// The image tag to follow, such as ghcr.io/me/app:main
@@ -145,10 +145,10 @@ enum Cmd2 {
         /// Only deploy images built by this GitHub repository (owner/repo), verified with `gh attestation verify`
         #[arg(long, value_name = "OWNER/REPO")]
         require_attestation: Option<String>,
-        /// Check once now (what the timer runs)
+        /// Look for a newer image once, now, and deploy it with a health check and a rollback (run it from your own timer or CI)
         #[arg(long)]
         check: bool,
-        /// Stop following
+        /// Stop following (the stack file keeps its current image)
         #[arg(long)]
         off: bool,
     },
@@ -757,7 +757,7 @@ fn deploy(cx: &mut Cx, a: DeployArgs) -> Result<i32> {
     let want = wanted_mib(&p.doc);
     if let Some(avail) = mem_available_mib(cx) {
         if want + 100 > avail && !a.ignore_memory {
-            return Ok(cx.refuse("Not enough memory", &format!("{name} may use {want} MiB and only {avail} MiB are available; remove an app, choose a smaller --memory, or move to a larger VPS (firstboot restore)")));
+            return Ok(cx.refuse("Not enough memory", &format!("{name} may use {want} MiB and only {avail} MiB are available; remove an app, choose a smaller --memory, or move to a larger VPS (restoring a backup there is manual for now: the `restic restore` steps in the docs; `firstboot restore` is not available yet)")));
         }
     }
     let rt = match runtime(cx) {
@@ -1881,12 +1881,11 @@ fn follow(
             image: img.clone(),
             require_attestation: attest,
         });
-        x.update = Some("auto".into());
         stack::set_x(&mut doc, &x);
         write_stack(cx, name, &doc)?;
         cx.ok(
             &format!("{name} follows {img}"),
-            "a timer checks for a new digest and deploys it after a health check",
+            &format!("recorded; nothing checks by itself yet: run `firstboot app follow {name} --check` when you want a newer image deployed"),
         );
         if x.follow
             .as_ref()

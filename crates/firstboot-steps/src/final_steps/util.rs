@@ -59,8 +59,12 @@ impl Profile {
         }
     }
 
-    /// The answer, else what step 00 recorded in `facts.json`, else a guess from the RAM (about 1, 2 and 4 GB).
+    /// The owner's override (`firstboot profile set`), else the answer, else what step 00 recorded in `facts.json`, else a
+    /// guess from the RAM (about 1, 2 and 4 GB).
     pub fn of(ctx: &Ctx) -> Profile {
+        if let Some(p) = crate::base::facts::profile_override(ctx) {
+            return Profile::parse(p.as_str()).unwrap_or(Profile::Lite);
+        }
         if let Some(p) = ctx.answers.profile.as_deref().and_then(Profile::parse) {
             return p;
         }
@@ -433,5 +437,25 @@ mod tests {
         assert_eq!(mode_of(&c.path("/usr/local/bin/tool")), Some(0o755));
         assert!(c.restore_file("/usr/local/bin/tool").unwrap());
         assert!(!c.path("/usr/local/bin/tool").exists());
+    }
+
+    #[test]
+    fn the_profile_override_is_honoured_by_the_late_steps_too() {
+        let d = tempfile::tempdir().unwrap();
+        let c = Ctx::new(d.path(), firstboot_core::Ui::plain());
+        c.write_file(
+            "/var/lib/firstboot/facts.json",
+            "{\"profile\":\"standard\"}",
+            0o600,
+        )
+        .unwrap();
+        assert_eq!(Profile::of(&c).pick("l", "s", "f"), "s");
+        c.write_file(
+            "/etc/firstboot/profile.json",
+            "{\"profile\":\"lite\"}",
+            0o644,
+        )
+        .unwrap();
+        assert_eq!(Profile::of(&c).pick("l", "s", "f"), "l");
     }
 }

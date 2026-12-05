@@ -2,7 +2,7 @@
 
 use firstboot_core::Step;
 
-mod blocky;
+pub(crate) mod blocky;
 mod components;
 mod dns;
 pub(crate) mod domain;
@@ -10,7 +10,7 @@ pub(crate) mod domain;
 mod live;
 pub(crate) mod proxy;
 mod runtime;
-mod util;
+pub(crate) mod util;
 pub(crate) mod wireguard;
 
 pub fn steps() -> Vec<Box<dyn Step>> {

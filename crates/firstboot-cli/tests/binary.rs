@@ -211,11 +211,7 @@ fn completions_and_man_pages_come_from_the_same_definitions() {
 #[test]
 fn dry_run_changes_nothing() {
     let r = root();
-    let (code, _) = call(
-        &r,
-        &["profile", "set", "lite", "--yes", "--dry-run", "--force"],
-        None,
-    );
+    let (code, _) = call(&r, &["profile", "set", "lite", "--yes", "--dry-run"], None);
     assert_eq!(code, 0);
     assert!(!r.path().join("etc/firstboot/profile.json").exists());
 }

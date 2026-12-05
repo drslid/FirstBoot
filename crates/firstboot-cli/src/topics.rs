@@ -129,8 +129,9 @@ Let an AI assistant help, safely
   firstboot mcp revoke claude                       take it back
   firstboot mcp disable                             switch every assistant off
 
-Scopes: read (default), operate (restart an app, run a backup), deploy, admin. Dangerous actions always wait for your
-approval in the panel. Secrets are never sent to an assistant.
+Scopes: read (default), operate (restart an app, run a backup), deploy (deploy, update, roll back), network (VPN devices,
+allowed and blocked websites), security (trusted and banned addresses), admin (everything, plus component updates).
+Dangerous actions always wait for your approval: firstboot mcp approvals. Secrets are never sent to an assistant.
 ";
 
 const LOCKDOWN: &str = "\

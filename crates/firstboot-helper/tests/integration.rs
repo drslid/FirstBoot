@@ -219,7 +219,6 @@ fn the_mcp_identity_gets_the_smaller_list() {
     for argv in [
         &["vpn", "add", "Phone", "--reveal", "--yes"][..],
         &["vpn", "qr", "Phone"],
-        &["ports", "open", "tcp-8080", "--yes"],
         &["block", "lists", "add", "oisd", "--yes"],
         &["profile", "set", "lite", "--yes"],
         &["check", "--fix", "time-sync", "--yes"],
@@ -235,7 +234,7 @@ fn the_mcp_identity_gets_the_smaller_list() {
     );
     let panel = start(Some(Identity::Panel), "exit 0", |_| {});
     assert_eq!(
-        code(&panel.client(None, &["ports", "open", "tcp-8080", "--yes"])),
+        code(&panel.client(None, &["profile", "set", "lite", "--yes"])),
         0
     );
 }

@@ -16,7 +16,8 @@ pub const REGISTRY: &str = "/etc/firstboot/mcp/clients.json";
 /// it (a machine where the MCP server is not installed) nothing is published.
 const RUN_DIR: &str = "/etc/firstboot/mcp/run";
 const RUN_REGISTRY: &str = "/etc/firstboot/mcp/run/clients.json";
-pub const SCOPES: &[&str] = &["read", "operate", "deploy", "admin"];
+/// The scopes of the MCP server (`firstboot-mcp`, `Scope::ALL`), which the OAuth consent screen offers too.
+pub const SCOPES: &[&str] = &["read", "operate", "deploy", "network", "security", "admin"];
 
 /// Where the MCP server (`firstboot-mcp`, step 14) keeps its files: OAuth grants, approvals and its state.
 const MCP_CONFIG_DIR: &str = RUN_DIR;
@@ -74,7 +75,7 @@ fn save_registry(cx: &mut Cx, reg: &Registry) -> anyhow::Result<()> {
 #[derive(Args, Debug)]
 #[command(
     about = "AI assistants allowed to act on this server",
-    long_about = "Controls which AI assistants (ChatGPT, Claude, ...) may use this server's MCP endpoint. Each assistant gets its own token with\nscopes and an expiry; the token is shown once and only its hash is stored. Dangerous actions still wait for your approval in\nthe panel. Secrets are never sent to an assistant.\n\nScopes: read (look), operate (restart an app, run a backup), deploy (deploy apps), admin (devices, exceptions, updates, domains).",
+    long_about = "Controls which AI assistants (ChatGPT, Claude, ...) may use this server's MCP endpoint. Each assistant gets its own token with\nscopes and an expiry; the token is shown once and only its hash is stored. Dangerous actions still wait for your approval:\nlist and approve them with `firstboot mcp approvals`. Secrets are never sent to an assistant.\n\nScopes: read (see the state), operate (restart an app, run a backup), deploy (deploy, update and roll back apps), network (VPN\ndevices, allow or block websites), security (trusted and banned addresses), admin (everything above, plus component updates).",
     after_long_help = "Examples:\n  firstboot mcp status\n  firstboot mcp grant claude --scope read\n  firstboot mcp grant claude --scope read,operate --for 30d\n  firstboot mcp revoke claude\n  firstboot mcp disable"
 )]
 pub struct Opts {
@@ -92,7 +93,7 @@ enum Cmd {
     Grant {
         /// A name for the assistant, such as `claude`
         name: String,
-        /// Scopes, comma separated: read, operate, deploy, admin
+        /// Scopes, comma separated: read, operate, deploy, network, security, admin
         #[arg(long, default_value = "read", value_delimiter = ',')]
         scope: Vec<String>,
         /// How long the token lasts (30d by default, 90d at most with admin)
@@ -535,7 +536,7 @@ fn grant(
             cx.emit(
                 Tag::Fail,
                 &format!("`{s}` is not a scope"),
-                Some("use: read, operate, deploy, admin"),
+                Some("use: read, operate, deploy, network, security, admin"),
                 json!({"usage":true}),
             );
             return Ok(exit::USAGE);
@@ -1080,5 +1081,61 @@ mod tests {
             std::fs::read_to_string(copy).unwrap(),
             std::fs::read_to_string(d.path().join("etc/firstboot/mcp/clients.json")).unwrap()
         );
+    }
+
+    #[test]
+    fn grant_accepts_the_six_scopes_of_the_mcp_server() {
+        // the names are those of `Scope` in the MCP server, which the OAuth consent screen offers
+        let source = include_str!("../../../firstboot-mcp/src/config.rs");
+        let from_server: Vec<&str> = source
+            .lines()
+            .filter_map(|l| {
+                l.trim()
+                    .strip_prefix("Scope::")
+                    .and_then(|r| r.split_once("=> \""))
+                    .and_then(|(_, n)| n.strip_suffix("\","))
+                    .filter(|n| !n.contains(' '))
+            })
+            .collect();
+        let mut want: Vec<&str> = from_server.clone();
+        want.sort();
+        want.dedup();
+        let mut have: Vec<&str> = SCOPES.to_vec();
+        have.sort();
+        assert_eq!(
+            have, want,
+            "the CLI and the MCP server must offer the same scopes"
+        );
+        let (mut cx, _d, _s) = cx_with(FakeSys::new());
+        cx.yes = true;
+        let all: Vec<String> = SCOPES.iter().map(|s| s.to_string()).collect();
+        let code = run(
+            Opts {
+                cmd: Cmd::Grant {
+                    name: "claude".into(),
+                    scope: all,
+                    duration: "30d".into(),
+                    reveal: false,
+                },
+            },
+            &mut cx,
+        );
+        assert_eq!(code, 0, "{:?}", tags(&cx));
+        for scope in ["network", "security"] {
+            let (mut cx, _d, _s) = cx_with(FakeSys::new());
+            cx.yes = true;
+            let code = run(
+                Opts {
+                    cmd: Cmd::Grant {
+                        name: "x".into(),
+                        scope: vec![scope.into()],
+                        duration: "30d".into(),
+                        reveal: false,
+                    },
+                },
+                &mut cx,
+            );
+            assert_eq!(code, 0, "{scope}");
+        }
     }
 }

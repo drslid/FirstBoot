@@ -162,10 +162,8 @@ pub fn stack_for(
         },
         healthcheck: (!app.health_path.is_empty()).then(|| Health {
             path: app.health_path.into(),
-            interval: "30s".into(),
         }),
-        backup: Some(BackupDecl {
-            paths: vec!["./data".into()],
+        backup: (!app.backup_pre.is_empty()).then(|| BackupDecl {
             pre: app.backup_pre.into(),
         }),
         update: Some("notify".into()),
@@ -197,10 +195,6 @@ pub fn stack_for_image(
             pids: None,
             cpus: None,
         },
-        backup: Some(BackupDecl {
-            paths: vec!["./data".into()],
-            pre: String::new(),
-        }),
         update: Some("notify".into()),
         ..XFirstboot::default()
     };

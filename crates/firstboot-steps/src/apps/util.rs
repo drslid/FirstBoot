@@ -33,6 +33,14 @@ pub enum Profile {
 }
 
 impl Profile {
+    fn from_facts(p: crate::base::facts::Profile) -> Profile {
+        match p {
+            crate::base::facts::Profile::Lite => Profile::Lite,
+            crate::base::facts::Profile::Standard => Profile::Standard,
+            crate::base::facts::Profile::Full => Profile::Full,
+        }
+    }
+
     pub fn parse(s: &str) -> Option<Profile> {
         match s.trim().to_ascii_lowercase().as_str() {
             "lite" => Some(Profile::Lite),
@@ -42,9 +50,19 @@ impl Profile {
         }
     }
 
-    /// The profile of the answers; without one, chosen from the RAM like step 00 does (about 1, 2 and 4 GB).
+    /// The owner's override (`firstboot profile set`), else the profile of the answers, else what step 00 recorded in
+    /// `facts.json`, else chosen from the RAM like step 00 does (about 1, 2 and 4 GB).
     pub fn of(ctx: &Ctx) -> Profile {
+        if let Some(p) = crate::base::facts::profile_override(ctx) {
+            return Profile::from_facts(p);
+        }
         if let Some(p) = ctx.answers.profile.as_deref().and_then(Profile::parse) {
+            return p;
+        }
+        if let Some(p) = crate::base::facts::Facts::load(ctx)
+            .ok()
+            .and_then(|f| Profile::parse(&f.profile))
+        {
             return p;
         }
         match sys::mem_total_kb() {
@@ -607,5 +625,27 @@ mod tests {
         assert_eq!(Profile::of(&c), Profile::Lite);
         c.answers.profile = Some("full".into());
         assert_eq!(Profile::of(&c), Profile::Full);
+    }
+
+    #[test]
+    fn the_profile_override_beats_the_answers_and_the_facts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = ctx(dir.path());
+        c.answers.profile = Some("full".into());
+        c.write_file(
+            "/var/lib/firstboot/facts.json",
+            "{\"profile\":\"standard\"}",
+            0o600,
+        )
+        .unwrap();
+        c.answers.profile = None;
+        assert_eq!(Profile::of(&c), Profile::Standard, "the facts of step 00");
+        c.write_file(
+            "/etc/firstboot/profile.json",
+            "{\"profile\":\"lite\"}",
+            0o644,
+        )
+        .unwrap();
+        assert_eq!(Profile::of(&c), Profile::Lite, "the override");
     }
 }

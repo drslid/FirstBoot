@@ -149,7 +149,7 @@ Commands:
   expose    Publish the app again under its domain
   remove    Stop the app (its data stays unless --purge)
   shell     Open a shell in the app's container
-  follow    Follow an image tag: deploy each new image after a health check
+  follow    Follow an image tag: `--check` deploys a newer image after a health check (nothing runs it by itself yet)
 
 Examples:
   firstboot app deploy --list
@@ -416,7 +416,7 @@ Arguments:
 ### firstboot app follow
 
 ```text
-Follow an image tag: deploy each new image after a health check
+Follow an image tag: `--check` deploys a newer image after a health check (nothing runs it by itself yet)
 
 Usage: firstboot app follow [OPTIONS] <NAME> [IMAGE]
 
@@ -429,10 +429,10 @@ Options:
           Only deploy images built by this GitHub repository (owner/repo), verified with `gh attestation verify`
 
       --check
-          Check once now (what the timer runs)
+          Look for a newer image once, now, and deploy it with a health check and a rollback (run it from your own timer or CI)
 
       --off
-          Stop following
+          Stop following (the stack file keeps its current image)
 ```
 
 ## firstboot domain
@@ -668,7 +668,8 @@ Usage: firstboot vpn prune [OPTIONS]
 
 ```text
 Controls Blocky, the DNS ad blocker every VPN device uses. Pause it for a while, allow a site that breaks, block one that
-should not load, and ask why a name is blocked. The API address is read from /etc/blocky/config.yml (or FIRSTBOOT_BLOCKY_API).
+should not load, and ask why a name is blocked. The API address is read from /etc/blocky/blocky.yml (or FIRSTBOOT_BLOCKY_API). Your own allow and block entries live in
+/etc/blocky/lists/custom-allow.txt and custom-deny.txt, the files the installer set up; Blocky reloads them as soon as you change them.
 
 Usage: firstboot block [OPTIONS] <COMMAND>
 
@@ -1345,10 +1346,11 @@ Usage: firstboot alert flush [OPTIONS]
 
 ```text
 Controls which AI assistants (ChatGPT, Claude, ...) may use this server's MCP endpoint. Each assistant gets its own token with
-scopes and an expiry; the token is shown once and only its hash is stored. Dangerous actions still wait for your approval in
-the panel. Secrets are never sent to an assistant.
+scopes and an expiry; the token is shown once and only its hash is stored. Dangerous actions still wait for your approval:
+list and approve them with `firstboot mcp approvals`. Secrets are never sent to an assistant.
 
-Scopes: read (look), operate (restart an app, run a backup), deploy (deploy apps), admin (devices, exceptions, updates, domains).
+Scopes: read (see the state), operate (restart an app, run a backup), deploy (deploy, update and roll back apps), network (VPN
+devices, allow or block websites), security (trusted and banned addresses), admin (everything above, plus component updates).
 
 Usage: firstboot mcp [OPTIONS] <COMMAND>
 
@@ -1396,7 +1398,7 @@ Arguments:
   <NAME>  A name for the assistant, such as `claude`
 
 Options:
-      --scope <SCOPE>   Scopes, comma separated: read, operate, deploy, admin [default: read]
+      --scope <SCOPE>   Scopes, comma separated: read, operate, deploy, network, security, admin [default: read]
 
       --for <DURATION>  How long the token lasts (30d by default, 90d at most with admin) [default: 30d]
 
@@ -1499,24 +1501,26 @@ Options:
 
 ```text
 The profile sets how much memory the security stack may use: lite (about 1 GB machines), standard (2 GB), full (4 GB and more).
-It is picked from the machine's memory at install and can change later. Changing it shows what would be re-tuned and asks first;
-the new profile is applied by re-running the installer's steps (firstboot setup).
+Step 00 picks it from the machine's memory at install (recorded in /var/lib/firstboot/facts.json). `profile set` records your choice in
+/etc/firstboot/profile.json, which wins and which the installer's steps read; it refuses a profile the memory cannot carry, shows what
+it re-tunes and asks first. Apply it by running the steps again: firstboot setup.
 
 Usage: firstboot profile [OPTIONS] <COMMAND>
 
 Commands:
-  show  The current profile, and what the machine suits
-  set   Change the profile
+  show  The current profile, where it comes from, and what the machine suits
+  set   Change the profile (never above what the memory allows)
 
 Examples:
   firstboot profile show
-  firstboot profile set standard
+  firstboot profile set lite
+  firstboot profile set standard --dry-run
 ```
 
 ### firstboot profile show
 
 ```text
-The current profile, and what the machine suits
+The current profile, where it comes from, and what the machine suits
 
 Usage: firstboot profile show [OPTIONS]
 ```
@@ -1524,15 +1528,12 @@ Usage: firstboot profile show [OPTIONS]
 ### firstboot profile set
 
 ```text
-Change the profile
+Change the profile (never above what the memory allows)
 
 Usage: firstboot profile set [OPTIONS] <PROFILE>
 
 Arguments:
   <PROFILE>  lite, standard or full
-
-Options:
-      --force           Allow a profile that is too big for this machine's memory
 ```
 
 ## firstboot ports

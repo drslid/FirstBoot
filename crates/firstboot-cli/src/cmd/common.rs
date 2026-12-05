@@ -45,22 +45,53 @@ pub fn load_exceptions(cx: &Cx) -> anyhow::Result<Exceptions> {
     cx.read_json(EXCEPTIONS)
 }
 
+/// Where the profile comes from. The installer (step 00) records what it detected in `facts.json`; `firstboot profile set`
+/// writes an override that the steps read as well, and that wins.
+pub struct ProfileState {
+    pub current: String,
+    /// What step 00 recorded.
+    pub detected: Option<String>,
+    pub overridden: Option<String>,
+    /// The largest profile this machine's memory allows.
+    pub fits: String,
+}
+
+pub fn mem_total_kb(cx: &Cx) -> Option<u64> {
+    match cx.ctx.read("/proc/meminfo").ok().flatten() {
+        Some(t) => t
+            .lines()
+            .find(|l| l.starts_with("MemTotal:"))?
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok(),
+        None => firstboot_core::sys::mem_total_kb(),
+    }
+}
+
+pub fn profile_state(cx: &Cx) -> ProfileState {
+    use firstboot_steps::profile_api;
+    let fits = mem_total_kb(cx)
+        .and_then(|kb| profile_api::largest_for_ram_kb(kb).ok())
+        .unwrap_or("lite")
+        .to_string();
+    let overridden = profile_api::profile_override(&cx.ctx).map(String::from);
+    let detected = profile_api::detected(&cx.ctx);
+    let current = overridden
+        .clone()
+        .or_else(|| detected.clone())
+        .or_else(|| cx.ctx.answers.profile.clone())
+        .unwrap_or_else(|| fits.clone());
+    ProfileState {
+        current,
+        detected,
+        overridden,
+        fits,
+    }
+}
+
 pub fn profile(cx: &Cx) -> String {
-    #[derive(Default, Deserialize)]
-    struct P {
-        #[serde(default)]
-        profile: String,
-    }
-    let p: P = cx
-        .read_json("/etc/firstboot/profile.json")
-        .unwrap_or_default();
-    if !p.profile.is_empty() {
-        return p.profile;
-    }
-    if let Some(p) = &cx.ctx.answers.profile {
-        return p.clone();
-    }
-    "standard".into()
+    profile_state(cx).current
 }
 
 pub fn wg_server(cx: &Cx) -> Option<ServerConf> {

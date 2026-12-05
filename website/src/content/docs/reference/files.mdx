@@ -34,7 +34,7 @@ The backup job saves `/etc/firstboot`, `/var/lib/firstboot`, `/etc/wireguard`, `
 | `backup.json` | `0644` | step 16, `backup targets` | The backup targets and paths |
 | `alerts.json` | `0600` | step 17, `alert set` | ntfy topic, e-mail settings, quiet hours. The topic works like a password |
 | `heartbeat.env` | `0600` | step 17 | The address pinged every 5 minutes |
-| `blocky/allowlist.txt`, `denylist.txt` | | `block allow`, `block deny` | The rules `firstboot block` writes |
+| `/etc/blocky/lists/custom-allow.txt`, `custom-deny.txt` | `0644` | `block allow`, `block deny` | The rules `firstboot block` writes; Blocky reads the same files |
 | `panel/` | `0750`, `root:firstboot-mcp` | step 14 | Holds `users.json` |
 | `panel/users.json` | `0640`, `root:firstboot-mcp` | `mcp sync-users` | The panel's users, converted for the MCP server |
 | `mcp/clients.json` | `0600` | step 14, `mcp grant`, `mcp disable` | The registry of static MCP tokens and the global switch |

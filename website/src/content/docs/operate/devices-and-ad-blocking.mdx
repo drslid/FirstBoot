@@ -137,16 +137,7 @@ firstboot block log -f                    # the latest lookups, live
 
 </Steps>
 
-<Aside type="caution" title="Allow and block lists in 0.1.0">
-`firstboot block allow` and `block deny` save the name in `/etc/firstboot/blocky/allowlist.txt` or `denylist.txt`. The Blocky configuration the installer writes reads two other files: `/etc/blocky/lists/custom-allow.txt` and `/etc/blocky/lists/custom-deny.txt`. FirstBoot notices and prints *Blocky's configuration does not use ...* with exit code 1, and the change has no effect. Until the two are joined, put the name (one per line, or `*.example.com` for a name and its subdomains) in the file Blocky reads, then reload the lists:
-
-```bash
-echo "cdn.example.com" | sudo tee -a /etc/blocky/lists/custom-allow.txt
-sudo curl -fsS -X POST http://127.0.0.1:4000/api/lists/refresh
-```
-
-This comes from the configuration the installer writes, and has not been tried on a real server.
-</Aside>
+`block allow` and `block deny` save the name in `/etc/blocky/lists/custom-allow.txt` or `custom-deny.txt`, the files the installer's Blocky configuration reads, then ask Blocky to refresh its lists. The effect is immediate: a name you deny answers `0.0.0.0` right away, and a name you allow resolves again even if one of the big lists blocks it.
 
 The panel's **Ad blocking** screen does the same on a phone or a computer:
 

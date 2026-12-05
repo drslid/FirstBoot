@@ -14,8 +14,8 @@ use super::wireguard;
 
 const BIN: &str = "/usr/local/bin/blocky";
 pub const CONFIG: &str = "/etc/blocky/blocky.yml";
-const DENY_FILE: &str = "/etc/blocky/lists/custom-deny.txt";
-const ALLOW_FILE: &str = "/etc/blocky/lists/custom-allow.txt";
+pub const DENY_FILE: &str = "/etc/blocky/lists/custom-deny.txt";
+pub const ALLOW_FILE: &str = "/etc/blocky/lists/custom-allow.txt";
 const UNIT_FILE: &str = "/etc/systemd/system/blocky.service";
 const UNIT: &str = "blocky.service";
 pub const LOG_DIR: &str = "/var/log/blocky";

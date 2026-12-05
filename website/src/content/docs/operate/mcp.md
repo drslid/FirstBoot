@@ -229,6 +229,6 @@ The key starts with `fbmcp_` and is shown once. Only its hash is kept. Give it t
 claude mcp add --transport http firstboot https://mcp.example.com/mcp --header "Authorization: Bearer fbmcp_..."
 ```
 
-The same approvals, scopes and limits apply. Fixed keys use four scopes: `read`, `operate`, `deploy` and `admin` (the sign-in page offers six). `firstboot mcp revoke claude` ends a key. The key also works through the VPN, without a public name: `http://10.44.0.1/mcp`. To allow OAuth only, start the server with `--no-static-tokens`. We did not test this with Claude Code here.
+The same approvals, scopes and limits apply. Fixed keys can use the same six scopes as the sign-in page: `read`, `operate`, `deploy`, `network`, `security` and `admin`. `firstboot mcp revoke claude` ends a key. The key also works through the VPN, without a public name: `http://10.44.0.1/mcp`. To allow OAuth only, start the server with `--no-static-tokens`. We did not test this with Claude Code here.
 
 A key in a URL is never accepted: only the `Authorization` header.

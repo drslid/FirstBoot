@@ -1,5 +1,5 @@
 //! The application definition of plan section 12: a Compose file plus the `x-firstboot` block, its safety analysis,
-//! the defaults FirstBoot adds, and the nginx vhost it generates.
+//! and the defaults FirstBoot adds. The nginx sites come from the steps (`cmd/proxy.rs`).
 
 use std::collections::BTreeMap;
 
@@ -41,17 +41,14 @@ pub struct Resources {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+/// The only key of `healthcheck` that is read: the path the deploy asks for on the web port.
 pub struct Health {
     #[serde(default)]
     pub path: String,
-    #[serde(default)]
-    pub interval: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct BackupDecl {
-    #[serde(default)]
-    pub paths: Vec<String>,
     /// A command run inside the first service before the backup (a database dump).
     #[serde(default)]
     pub pre: String,
@@ -241,6 +238,26 @@ pub fn analyse(doc: &Value, stack_dir: &str) -> Vec<Finding> {
     let Some(services) = doc["services"].as_object() else {
         return out;
     };
+    let x = &doc["x-firstboot"];
+    for (key, why) in [
+        (
+            "healthcheck.interval",
+            "the deploy waits for the health check as long as --wait says; an interval is not used",
+        ),
+        (
+            "backup.paths",
+            "everything under /srv/apps is backed up; a list of paths is not used (a database dump goes in backup.pre)",
+        ),
+    ] {
+        let (a, b) = key.split_once('.').unwrap_or((key, ""));
+        if !x[a][b].is_null() {
+            out.push(finding(
+                Level::Warn,
+                "unused-key",
+                format!("x-firstboot.{key} is ignored: {why}"),
+            ));
+        }
+    }
     let declared: Vec<(String, u16)> = x_of(doc)
         .ports
         .iter()
@@ -556,37 +573,6 @@ pub fn pick_host_port(name: &str, taken: &[u16]) -> u16 {
     p
 }
 
-/// The file nginx reads for an app: port 80 always (the certificate challenge), port 443 once the certificate exists.
-pub fn render_vhost(app: &str, domains: &[String], upstream: &str, tls: bool) -> String {
-    let names = domains.join(" ");
-    let cert_dir = format!(
-        "/var/lib/firstboot/certs/{}",
-        domains.first().map(String::as_str).unwrap_or(app)
-    );
-    let mut s = format!("# Managed by FirstBoot for the app {app}. Changes are overwritten: use `firstboot domain attach`.\n");
-    s.push_str(&format!(
-        "server {{\n    listen 80;\n    listen [::]:80;\n    server_name {names};\n\n    location /.well-known/acme-challenge/ {{\n        root /var/lib/firstboot/acme;\n    }}\n\n"
-    ));
-    if tls {
-        s.push_str("    location / {\n        return 301 https://$host$request_uri;\n    }\n}\n\n");
-        s.push_str(&format!(
-            "server {{\n    listen 443 ssl http2;\n    listen [::]:443 ssl http2;\n    server_name {names};\n\n    ssl_certificate {cert_dir}/fullchain.pem;\n    ssl_certificate_key {cert_dir}/privkey.pem;\n    ssl_protocols TLSv1.2 TLSv1.3;\n    ssl_session_cache shared:fbssl:2m;\n    ssl_session_timeout 1d;\n    ssl_session_tickets off;\n\n    add_header Strict-Transport-Security \"max-age=63072000\" always;\n    add_header X-Content-Type-Options nosniff always;\n    add_header Referrer-Policy strict-origin-when-cross-origin always;\n\n"
-        ));
-        s.push_str(&proxy_location(upstream));
-        s.push_str("}\n");
-    } else {
-        s.push_str(&proxy_location(upstream));
-        s.push_str("}\n");
-    }
-    s
-}
-
-fn proxy_location(upstream: &str) -> String {
-    format!(
-        "    location / {{\n        proxy_pass http://{upstream};\n        proxy_http_version 1.1;\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto $scheme;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection \"upgrade\";\n        proxy_read_timeout 300s;\n    }}\n"
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -622,6 +608,21 @@ volumes:
             !f.iter().any(|f| f.text.contains("hunter2")),
             "a secret value is never repeated"
         );
+    }
+
+    #[test]
+    fn keys_that_nothing_reads_are_called_out() {
+        let doc = parse(
+            "services:\n  web:\n    image: ghcr.io/me/app:1.2.3\nx-firstboot:\n  healthcheck:\n    interval: 5s\n  backup:\n    paths: [/data]\n",
+        )
+        .unwrap();
+        let f = analyse(&doc, "/srv/apps/blog");
+        let unused: Vec<_> = f.iter().filter(|f| f.id == "unused-key").collect();
+        assert_eq!(unused.len(), 2);
+        assert!(unused.iter().all(|f| f.level == Level::Warn));
+        assert!(analyse(&parse(COMPOSE).unwrap(), "/srv/apps/blog")
+            .iter()
+            .all(|f| f.id != "unused-key"));
     }
 
     #[test]
@@ -692,32 +693,6 @@ volumes:
         );
         assert!(parse("nothing: here").is_err());
         assert!(parse("services: {}").is_err());
-    }
-
-    #[test]
-    fn the_vhost_has_the_challenge_and_only_proxies_locally() {
-        let v = render_vhost(
-            "shop",
-            &["shop.example.com".into()],
-            "127.0.0.1:18001",
-            false,
-        );
-        assert!(
-            v.contains("acme-challenge")
-                && v.contains("proxy_pass http://127.0.0.1:18001")
-                && !v.contains("443")
-        );
-        let t = render_vhost(
-            "shop",
-            &["shop.example.com".into()],
-            "127.0.0.1:18001",
-            true,
-        );
-        assert!(
-            t.contains("listen 443 ssl")
-                && t.contains("certs/shop.example.com/fullchain.pem")
-                && t.contains("return 301")
-        );
     }
 
     #[test]

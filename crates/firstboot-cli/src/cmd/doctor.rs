@@ -249,7 +249,7 @@ fn render(records: &[Value]) -> String {
 const BUNDLE_FILES: &[&str] = &[
     "/etc/os-release",
     "/etc/ssh/sshd_config",
-    "/etc/blocky/config.yml",
+    "/etc/blocky/blocky.yml",
     "/etc/firstboot/profile.json",
     "/etc/firstboot/updates.json",
     "/etc/firstboot/domains.json",
@@ -511,7 +511,7 @@ mod tests {
         let (mut cx, d, _s) = cx_with(FakeSys::new().on("journalctl -u nginx", Out::good("2026-12-05T10:00:00+0000 nginx: token=s3cr3tTopicValue from anna.private@example.com\n")).on("systemctl show", Out::good("loaded\nactive\n")).on("nft list ruleset", Out::good("table inet x {}\n")));
         cx.sys = Box::new(Hybrid(FakeSys::new().on("journalctl -u nginx", Out::good("2026-12-05T10:00:00+0000 nginx: token=s3cr3tTopicValue from anna.private@example.com\n")).on("systemctl show", Out::good("loaded\nactive\n")).on("nft list ruleset", Out::good("table inet x {}\n"))));
         for (rel, text) in [
-            ("etc/blocky/config.yml", "ports:\n  http: 10.44.0.1:4000\nupstreams:\n  password: hunter2-supersecret\n"),
+            ("etc/blocky/blocky.yml", "ports:\n  http: 10.44.0.1:4000\nupstreams:\n  password: hunter2-supersecret\n"),
             ("var/lib/firstboot/state.json", "{\"steps\":{},\"owner\":\"anna.private@example.com\",\"AWS_KEY\":\"AKIAIOSFODNN7EXAMPLE\"}"),
             ("etc/wireguard/wg0.conf", "[Interface]\nPrivateKey = YNqHbfBQKaGvzefSZ4q6mVa3gZzDi6tsLLWb7e8P3H8=\n"),
             ("etc/firstboot/alerts.json", "{\"ntfy\":{\"topic\":\"s3cr3tTopicValue\"}}"),

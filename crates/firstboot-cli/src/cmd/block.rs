@@ -11,19 +11,20 @@ use crate::cx::Cx;
 use crate::sys::blocky::{self, BlockyConf};
 use crate::util;
 
-const ALLOW: &str = "/etc/firstboot/blocky/allowlist.txt";
-const DENY: &str = "/etc/firstboot/blocky/denylist.txt";
+// The same files and config that step 10 renders; Blocky reads the lists and `/api/lists/refresh` reloads them.
+const ALLOW: &str = firstboot_steps::blocky_api::ALLOW_FILE;
+const DENY: &str = firstboot_steps::blocky_api::DENY_FILE;
 const CONFIG_FILES: &[&str] = &[
+    firstboot_steps::blocky_api::CONFIG,
     "/etc/blocky/config.yml",
     "/etc/blocky/config.yaml",
-    "/etc/blocky/blocky.yml",
 ];
 const DEFAULT_LOG_DIR: &str = "/var/log/blocky";
 
 #[derive(Args, Debug)]
 #[command(
     about = "Ad blocking: pause, allow, block, why a site is blocked",
-    long_about = "Controls Blocky, the DNS ad blocker every VPN device uses. Pause it for a while, allow a site that breaks, block one that\nshould not load, and ask why a name is blocked. The API address is read from /etc/blocky/config.yml (or FIRSTBOOT_BLOCKY_API).",
+    long_about = "Controls Blocky, the DNS ad blocker every VPN device uses. Pause it for a while, allow a site that breaks, block one that\nshould not load, and ask why a name is blocked. The API address is read from /etc/blocky/blocky.yml (or FIRSTBOOT_BLOCKY_API). Your own allow and block entries live in\n/etc/blocky/lists/custom-allow.txt and custom-deny.txt, the files the installer set up; Blocky reloads them as soon as you change them.",
     after_long_help = "Examples:\n  firstboot block status\n  firstboot block pause 30m\n  firstboot block why ads.example.net\n  firstboot block allow cdn.example.com\n  firstboot block deny tracker.example.org\n  firstboot block lists\n  firstboot block log -f"
 )]
 pub struct Opts {
@@ -378,7 +379,7 @@ fn lists(cx: &mut Cx) -> i32 {
     let Some(c) = conf(cx) else {
         cx.warn(
             "Blocky's configuration was not found",
-            "looked in /etc/blocky/config.yml",
+            "looked in /etc/blocky/blocky.yml",
         );
         return exit::FAILED;
     };
@@ -407,7 +408,11 @@ fn lists(cx: &mut Cx) -> i32 {
             .read(path)
             .ok()
             .flatten()
-            .map(|t| t.lines().filter(|l| !l.trim().is_empty()).count())
+            .map(|t| {
+                t.lines()
+                    .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+                    .count()
+            })
             .unwrap_or(0);
         cx.emit(
             Tag::Ok,
@@ -555,10 +560,10 @@ mod tests {
     use crate::cx::testing::*;
     use crate::sys::fake::FakeSys;
 
-    const CONF: &str = "ports:\n  http: 10.44.0.1:4000\nblocking:\n  denylists:\n    ads:\n      - https://example.org/hosts\n      - /etc/firstboot/blocky/denylist.txt\n  allowlists:\n    ads:\n      - /etc/firstboot/blocky/allowlist.txt\nqueryLog:\n  type: csv-client\n  target: /var/log/blocky\n";
+    const CONF: &str = "ports:\n  http: 10.44.0.1:4000\nblocking:\n  denylists:\n    ads:\n      - https://example.org/hosts\n      - /etc/blocky/lists/custom-deny.txt\n  allowlists:\n    ads:\n      - /etc/blocky/lists/custom-allow.txt\nqueryLog:\n  type: csv-client\n  target: /var/log/blocky\n";
 
     fn setup(d: &tempfile::TempDir) {
-        let f = d.path().join("etc/blocky/config.yml");
+        let f = d.path().join("etc/blocky/blocky.yml");
         std::fs::create_dir_all(f.parent().unwrap()).unwrap();
         std::fs::write(f, CONF).unwrap();
     }
@@ -651,7 +656,7 @@ mod tests {
             tags(&cx)
         );
         assert_eq!(
-            std::fs::read_to_string(d.path().join("etc/firstboot/blocky/denylist.txt")).unwrap(),
+            std::fs::read_to_string(d.path().join("etc/blocky/lists/custom-deny.txt")).unwrap(),
             "tracker.example.org\n"
         );
         assert!(s.called("HTTP POST 10.44.0.1:4000/api/lists/refresh"));
@@ -668,11 +673,11 @@ mod tests {
             0
         );
         assert_eq!(
-            std::fs::read_to_string(d.path().join("etc/firstboot/blocky/denylist.txt")).unwrap(),
+            std::fs::read_to_string(d.path().join("etc/blocky/lists/custom-deny.txt")).unwrap(),
             ""
         );
         assert_eq!(
-            std::fs::read_to_string(d.path().join("etc/firstboot/blocky/allowlist.txt")).unwrap(),
+            std::fs::read_to_string(d.path().join("etc/blocky/lists/custom-allow.txt")).unwrap(),
             "tracker.example.org\n"
         );
         assert_eq!(

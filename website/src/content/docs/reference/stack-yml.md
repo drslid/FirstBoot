@@ -34,9 +34,7 @@ All keys are optional. A key that is absent takes the default.
 | `resources.pids` | integer | 128 | Maximum number of processes per container |
 | `resources.cpus` | number | 0.5 | CPU limit per container |
 | `healthcheck.path` | path | `/` | The path deploy asks for on the web port; any answer below 500 counts as healthy |
-| `healthcheck.interval` | duration | none | Recorded for the catalogue (`30s`); the deploy check does not read it |
 | `backup.pre` | shell command | none | Run with `sh -c` in the public service (or the first service) before each backup, for example a database dump |
-| `backup.paths` | list | none | Recorded (`./data`); the backup saves the whole `/srv/apps` folder |
 | `update` | string | `notify` | The update policy shown by `firstboot app list`. `follow` sets it to `auto`. |
 | `follow.image` | image reference | none | The tag `firstboot app follow` tracks |
 | `follow.require_attestation` | `owner/repo` | none | Only deploy images attested as built by that GitHub repository (checked with `gh attestation verify`) |

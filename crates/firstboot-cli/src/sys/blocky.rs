@@ -184,11 +184,11 @@ mod tests {
 
     #[test]
     fn config() {
-        let y = "ports:\n  dns: 10.44.0.1:53\n  http: 10.44.0.1:4000\nblocking:\n  denylists:\n    ads:\n      - https://example.org/hosts\n  allowlists:\n    ads:\n      - /etc/firstboot/blocky/allowlist.txt\nqueryLog:\n  type: csv-client\n  target: /var/log/blocky\n";
+        let y = "ports:\n  dns: 10.44.0.1:53\n  http: 10.44.0.1:4000\nblocking:\n  denylists:\n    ads:\n      - https://example.org/hosts\n  allowlists:\n    ads:\n      - /etc/blocky/lists/custom-allow.txt\nqueryLog:\n  type: csv-client\n  target: /var/log/blocky\n";
         let c = parse_conf(y).unwrap();
         assert_eq!(c.http, "10.44.0.1:4000");
         assert_eq!(c.denylists[0].0, "ads");
-        assert_eq!(c.allowlists[0].1[0], "/etc/firstboot/blocky/allowlist.txt");
+        assert_eq!(c.allowlists[0].1[0], "/etc/blocky/lists/custom-allow.txt");
         assert_eq!(c.log_dir.as_deref(), Some("/var/log/blocky"));
         assert_eq!(
             parse_conf("ports:\n  http: 4000\n").unwrap().http,

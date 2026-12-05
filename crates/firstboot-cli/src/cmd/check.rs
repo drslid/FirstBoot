@@ -690,7 +690,8 @@ fn mcp_tokens(cx: &Cx) -> Item {
 }
 
 fn certificates(cx: &Cx) -> Item {
-    let dir = cx.path("/var/lib/firstboot/certs");
+    // where FirstBoot's ACME client keeps `<name>/fullchain.pem` (steps 12 and 13)
+    let dir = cx.path(super::proxy::CERT_DIR);
     let names: Vec<String> = std::fs::read_dir(&dir)
         .map(|d| {
             d.flatten()
@@ -1142,5 +1143,31 @@ mod tests {
             .path()
             .join("etc/ssh/sshd_config.d/01-firstboot-check.conf")
             .exists());
+    }
+
+    #[test]
+    fn certificates_are_read_where_the_acme_client_keeps_them() {
+        let (cx, d, _s) = cx_with(FakeSys::new());
+        // the old, wrong place does not count
+        let old = d.path().join("var/lib/firstboot/certs/old.example.com");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("fullchain.pem"), "x").unwrap();
+        assert_eq!(certificates(&cx).status, Status::Skip);
+        let dir = d
+            .path()
+            .join(firstboot_steps::proxy_api::CERTS_DIR.trim_start_matches('/'))
+            .join("shop.example.com");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("fullchain.pem"), "x").unwrap();
+        let i = certificates(&cx);
+        assert_eq!((i.status, i.evidence.as_str()), (Status::Pass, "1 valid"));
+        let (cx2, d2, _s2) =
+            cx_with(FakeSys::new().on("openssl x509", Out::with(1, "", "certificate will expire")));
+        let dir2 = d2.path().join("etc/firstboot/certs/shop.example.com");
+        std::fs::create_dir_all(&dir2).unwrap();
+        std::fs::write(dir2.join("fullchain.pem"), "x").unwrap();
+        let i = certificates(&cx2);
+        assert_eq!(i.status, Status::Fail);
+        assert!(i.evidence.contains("shop.example.com"));
     }
 }

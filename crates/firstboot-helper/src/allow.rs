@@ -268,8 +268,6 @@ pub static PANEL: &[Entry] = &[
     e(&["block", "lists", "refresh"], &[], &[], Always),
     e(&["block", "rules", "remove"], &[(Id, REQ)], &[], Always),
     // --- defence
-    e(&["ports", "open"], &[(Id, REQ)], &[], Always),
-    e(&["ports", "close"], &[(Id, REQ)], &[], Always),
     e(
         &["ban", "add"],
         &[(Addr, REQ)],
@@ -686,7 +684,6 @@ mod tests {
             "block lists add oisd --yes",
             "block lists refresh --yes",
             "block log --limit 50 --search ads --status blocked",
-            "ports open tcp-8080 --yes",
             "ban add 198.51.100.4 --for 1440m --reason spam --yes",
             "ban add 198.51.100.0/24 --yes",
             "ban add 2001:db8::1 --yes",
@@ -820,7 +817,6 @@ mod tests {
             &["app", "hide", "shop"],
             &["block", "lists", "add", "oisd"],
             &["block", "pause", "5m"],
-            &["ports", "open", "tcp-80"],
             &["ban", "remove", "198.51.100.4"],
             &["trust", "remove", "192.0.2.7"],
             &["check", "--fix", "time-sync"],
@@ -882,7 +878,6 @@ mod tests {
                 vec!["ban", "add", h],
                 vec!["vpn", "revoke", h],
                 vec!["backup", "now", "--target", h],
-                vec!["ports", "open", h],
                 vec!["profile", "set", h],
             ] {
                 let a: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
@@ -982,8 +977,6 @@ mod tests {
             "alert quiet 22:00-07:60",
             "alert quiet 2200-0700",
             "vpn level dev maximum",
-            "ports open",
-            "ports open a b",
             "app logs",
             "app logs a b c",
         ] {

@@ -91,13 +91,10 @@ The panel is built and tested (about 30 tests, and a script that visits every sc
 
 These are inconsistencies found while writing this documentation. They are listed in the order they are most likely to matter.
 
-- The profile chosen by the installer is stored in `/var/lib/firstboot/facts.json`, but `firstboot profile` and `doctor --memory` read `/etc/firstboot/profile.json` and assume `standard` without it.
-- The installed CrowdSec tuning is not exactly the measured one in ADR 0001 (see [Profiles and memory](/FirstBoot/reference/profiles-and-memory/#the-measured-budget)).
+- The installed CrowdSec tuning is close to the measured one in ADR 0001 but not identical: the bouncer limit is 32 MiB (ADR: 16) and `http-cve` is left out of `lite` (see [Profiles and memory](/FirstBoot/reference/profiles-and-memory/#the-measured-budget)).
 - nginx comes from the distribution's package; ADR 0002 decided on nginx.org's mainline repository. The generated proxy uses `keepalive 64` per upstream, where the ADR found that 64 collapses under 400 connections and recommends 512.
-- `firstboot block allow` and `block deny` write `/etc/firstboot/blocky/allowlist.txt` and `denylist.txt`, while the Blocky configuration written by step 10 lists `/etc/blocky/lists/custom-allow.txt` and `custom-deny.txt`.
-- `firstboot check` looks for certificates in `/var/lib/firstboot/certs`; they are in `/etc/firstboot/certs`.
-- The helper's panel allowlist has `ports open` and `ports close`, which the CLI does not accept.
-- `firstboot mcp grant` offers four scopes; the OAuth page offers six.
+- The panel calls some commands and options the CLI does not have yet (for example `app deploy --template`, `vpn add --group`, `block log --search`, `block lists add`). See [The panel](/FirstBoot/operate/panel/#what-works-on-a-real-server-in-010).
+- The CLI does not accept some forms the helper's allowlist already permits (`block allow --for`, `block lists add|remove`, `pause --device`). They are refused with exit code 2.
 
 ## Roadmap
 
