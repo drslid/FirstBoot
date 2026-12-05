@@ -1,7 +1,7 @@
 # firstboot-mcp: integration notes (files, commands, services)
 
 For the people wiring `firstboot-cli`, `firstboot-steps` and `firstboot-server` to the MCP server.
-User-facing words are in `docs/guides/mcp.md`.
+User-facing words are in the documentation site (`website/src/content/docs/operate/mcp.md`).
 
 ## The process
 

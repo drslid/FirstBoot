@@ -1,0 +1,82 @@
+---
+title: "Ports and network"
+description: "Every port a FirstBoot server uses and who may reach it: public, VPN or loopback. What firstboot ports shows, how container ports are guarded, and why your provider's cloud firewall still matters."
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+A FirstBoot server has four public doors at most: SSH, the web ports, WireGuard and, if you enable it, the MCP endpoint (which shares the web port). Everything else listens on the VPN address or on loopback. This page lists each port and the rule that guards it.
+
+The VPN network is `10.44.0.0/24` by default. The server is `10.44.0.1`, and the first device is `10.44.0.2`. You can change both with the answers `vpn_subnet` and `wireguard_port`.
+
+## Every port
+
+| Port | Protocol | Listener | Who may reach it | Notes |
+|---|---|---|---|---|
+| 22 | tcp | `sshd` | Public, until you close it | Key-only. After `firstboot ssh vpn-only --confirm`, only through the VPN. The firewall opens the ports `sshd -T` reports, not a fixed 22. |
+| 80 | tcp | nginx | Public | Certificate checks (HTTP-01) and the redirect to HTTPS. A name without a site gets the connection closed. |
+| 443 | tcp | nginx | Public | Your apps over HTTPS. A name without a site gets no certificate and no answer. The public MCP endpoint `mcp.<domain>` is a separate server block on the same port. |
+| 443 | udp | nginx | Public, only if you asked for HTTP/3 | Needs nginx 1.25 or later with QUIC; the step refuses otherwise. |
+| 51820 | udp | WireGuard (kernel) | Public | The only door to the private network. Pick another port with `wireguard_port`. |
+| 80 on `10.44.0.1` | tcp | nginx | VPN only | The panel and the local MCP endpoint. A source outside the VPN gets 403. See the note below. |
+| 53 on `10.44.0.1` and `127.0.0.1` | udp, tcp | Blocky | VPN and this machine | Never on the public address. |
+| `127.0.0.1:4000` | tcp | Blocky | This machine | Blocky's API. |
+| 8080 on `127.0.0.1` | tcp | CrowdSec | This machine | The local API, at the package default. The panel and `firstboot` read it. |
+| `127.0.0.1:18000` to `18999` | tcp | an app's container | This machine | The web port of an app, one per app, picked from the app's name. nginx proxies to it. |
+| `10.44.0.1:18000` to `18999` | tcp | an app's container | VPN only | The web port of an app deployed with `--vpn-only` or hidden with `app hide`. Plain HTTP over the VPN, no nginx. |
+| `127.0.0.1:18080`, `18443` | tcp | Kiri | This machine | Kiri's own routers, moved off 80 and 443 so that nginx can use them. |
+| as you chose | tcp or udp | an app's container | Public, after you confirm | A non-web port such as a game server, opened with `firstboot app port`. |
+| Unix sockets | | helper, panel, MCP server | The users in their groups | `/run/firstboot/helper.sock`, `/run/firstboot-panel/panel.sock`, `/run/firstboot-mcp/mcp.sock`. No TCP listener. |
+
+<Aside type="note" title="Why ss does not show the panel's address">
+nginx serves `10.44.0.1:80` from its wildcard port-80 socket and picks the server by destination address, so `ss` shows `0.0.0.0:80` and no separate VPN listener. The panel's server block includes the `vpn-only` snippet (a 403 for any source outside the VPN subnet), and the firewall accepts the VPN subnet only from `wg0`. To check it, read nginx's configuration (`nginx -T`), not `ss`.
+</Aside>
+
+`firstboot app port` refuses 22, 53, 80, 443 and 51820/udp: those belong to FirstBoot. A web app uses `--domain` instead.
+
+## The firewall in one paragraph
+
+One nftables table, `inet firstboot`, drops everything that is not loopback, established traffic, the VPN subnet on `wg0`, a few ICMP and DHCP types and the ports in `allow_tcp` and `allow_udp`. Steps open ports through files in `/etc/firstboot/nft.d/`, for example `20-web.nft` and `20-wireguard.nft`. CrowdSec's bouncer hooks in before this table. The full rules are on [Security model](/FirstBoot/reference/security/#firewall).
+
+## What `firstboot ports` shows
+
+```bash
+firstboot ports          # only what the internet can reach
+firstboot ports --all    # also loopback, private and VPN-only listeners
+firstboot ports --json   # one object per port
+```
+
+The command reads `ss`, the live nftables rules and the ports published by containers. Each line says what listens, whether the firewall lets a connection through, and why the port is open:
+
+```text
+[ OK ] tcp/443 nginx (0.0.0.0 and [::])    open to the internet · web: your apps over https
+[ OK ] udp/51820 ? (0.0.0.0)               open to the internet · WireGuard, your private network
+[WARN] tcp/8080 docker-proxy (0.0.0.0)     open (container ports skip the input rules) · the app shop published it on every address; use `firstboot app hide shop`
+```
+
+The lines show the format; the content depends on your server. For each port the JSON record has `protocol`, `port`, `address`, `process`, `reach` (`local`, `private` or `any`), `firewall` (`open`, `closed`, `interface:wg0`, `limited` or `unknown`), `internet` (true when a connection from the internet gets through), `container`, `why` and `expected`.
+
+A port that the internet can reach and that FirstBoot did not set up is a warning, and the command exits with 1. A port that is closed by the firewall, or only reachable through `wg0`, is fine. Run it as root: without root, the process name of some listeners is not visible. The panel's Security screen shows the same list, and `firstboot check` has the checks `ports-expected`, `containers-published` and `dns-resolver-exposure`.
+
+## Containers and the DOCKER-USER guard
+
+A published container port is not filtered by the input chain. The container engine's NAT sends the traffic to `FORWARD`, past the rules above. Firewall front ends such as UFW do not see it either.
+
+FirstBoot closes that gap in three ways:
+
+1. **Stacks never publish on every address.** `firstboot app deploy` rewrites published ports to `127.0.0.1`, or to the VPN address for a private app. The exceptions are the non-web ports you confirm.
+2. **A guard in `DOCKER-USER`.** Step 11 installs `firstboot-docker-user.service`, which runs `/usr/local/lib/firstboot/docker-user-guard`. It adds a `FIRSTBOOT-GUARD` chain to `DOCKER-USER` that lets through established traffic and traffic from `docker0`, `br-+`, `kiri+` and `wg0`, lets through the ports listed in `/etc/firstboot/docker-user-allow.conf`, and drops every other new connection that was redirected to a published port. The containers' own outbound traffic is not touched.
+3. **A check.** `firstboot ports` and `firstboot check` warn about a published port that nothing guards.
+
+The guard file holds one `tcp PORT` or `udp PORT` per line. `firstboot app port <app> 25565/tcp` writes the line and the entry in `/etc/firstboot/ports.json`, after it asks you to confirm. `firstboot app port <app> 25565/tcp --close` takes it away. Kiri publishes ports from its own process, so those go through the input chain; the guard applies once a bridge exists.
+
+During `firstboot lockdown`, a second table with priority -150 drops published container ports too (`ct status dnat drop`).
+
+## Your provider's cloud firewall
+
+Many providers offer a firewall in front of the VPS. Keep it, and keep it as strict as FirstBoot's own table: allow 22 (or none, once SSH is VPN-only), 80, 443 and 51820/udp, and nothing else. FirstBoot does not replace it, and FirstBoot cannot see it. Two rules follow from that:
+
+- If you open a port at the provider that FirstBoot's firewall does not accept, nothing will answer. Port 80 must stay open for certificate renewal.
+- If the provider's firewall blocks 51820/udp, the VPN cannot connect, and neither can the panel. Check it first when a device shows no handshake.
+
+For the first connection, step 09 waits for a handshake from your phone and ends with exit code 3 until it sees one. If the provider has its own firewall, open the WireGuard port there before you scan the QR code.

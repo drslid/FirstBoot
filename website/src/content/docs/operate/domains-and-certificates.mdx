@@ -1,0 +1,157 @@
+---
+title: "Domains and certificates"
+description: "Give your server an HTTPS name with your own domain, a free deSEC name or a test name, check it, understand staging and production certificates, rate limits and renewal, and fix what goes wrong."
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+FirstBoot gets and renews its HTTPS certificates itself, from Let's Encrypt, with nothing to install and no password to give. This page explains the three ways to get a name, how a name is checked, and what to do when a certificate does not come.
+
+A name is optional at install. Without one, the panel works over the VPN, and apps work on the VPN or on their own port. You need a name for a **public app**, for `https://panel.<name>`, and for AI assistants to reach the MCP server.
+
+## Three ways to get a name
+
+| Way | What you need | Good for |
+|---|---|---|
+| **Your own domain** | A domain you own, and access to its DNS. | Everything. |
+| **A free deSEC name** | A free account at [deSEC](https://desec.io) (a non-profit), and a token. | Having a real name without buying one. |
+| **A test name on sslip.io** | Nothing. `203-0-113-10.sslip.io` points to `203.0.113.10`. | A first try. Not for production. |
+
+In all three, FirstBoot needs the same two things from DNS: the name itself, and a wildcard for everything under it (`*.example.com`), both pointing to your server. The wildcard record lets a new app get `shop.example.com` without a new DNS record.
+
+### Your own domain
+
+<Steps>
+
+1. Ask FirstBoot what to enter. It prints the records and then checks them:
+
+   ```bash
+   sudo firstboot domain add example.com
+   ```
+
+   ```text
+   At your DNS provider, create these records for example.com (TTL 300 is fine, no token and no delegation needed):
+   [ .. ] example.com.  A  203.0.113.10        the name itself
+   [ .. ] *.example.com.  A  203.0.113.10      so every later app resolves without a new record
+   Optional: a CAA record `0 issue "letsencrypt.org"`.
+   ```
+
+   This is an example with made-up values. Your server's real public address is in the output.
+
+2. At your DNS provider, add the **two `A` records**. Use a short TTL (300 seconds) while you set up. If the server also has an IPv6 address, add the matching `AAAA` records. The optional `CAA` record means that only Let's Encrypt may issue for the name.
+
+3. Wait a few minutes and check:
+
+   ```bash
+   firstboot domain check example.com --wildcard
+   ```
+
+   It looks up the name, and a random name under the wildcard, and says what each one points to. Exit code 3 means DNS is not right yet: it prints what it saw and what it expected.
+
+4. Give the name to an app. FirstBoot asks for the certificate:
+
+   ```bash
+   sudo firstboot domain attach shop shop.example.com
+   ```
+
+</Steps>
+
+No DNS token and no delegation are needed: FirstBoot only reads the records. If your server sits behind NAT with a private address, give the public one: `--server-ip 203.0.113.10`.
+
+### A free deSEC name
+
+deSEC gives you a name under `dedyn.io` and an API. FirstBoot uses it to create the two records for you. In 0.1.0 this is done by the **installer**:
+
+<Steps>
+
+1. Sign up at [desec.io/signup](https://desec.io/signup) (a captcha and an e-mail confirmation, in your browser). Create a token for your name.
+2. Put the name and the token in the answers file:
+
+   ```json
+   {
+     "domain": "myserver.dedyn.io",
+     "extra": { "domain_mode": "desec", "desec_token": "YOUR-TOKEN" }
+   }
+   ```
+
+   A name that ends in `.dedyn.io` selects deSEC by itself.
+3. Run `firstboot setup --answers /root/answers.json`. FirstBoot creates the name at deSEC, sets `A myserver.dedyn.io` and `A *.myserver.dedyn.io` to your server, and goes on. Without a token it stops with exit code 3 and says so.
+
+</Steps>
+
+The token is used once. It is not stored on the server. The `firstboot domain` command has no deSEC option, so for a later name use your own domain or edit the records at deSEC yourself.
+
+### A test name on sslip.io
+
+`sslip.io` answers with the address written in the name. Use `203-0-113-10.sslip.io` for the server `203.0.113.10`: set `domain_mode` to `sslip` and leave `domain` out, and FirstBoot makes the name from the server's address. There is no account, but the certificate authority's limits can be shared by everybody who uses that domain, so it may fail on a busy day. Use it to try, not to run.
+
+## How a name is checked at install
+
+Step 13 of the installer runs in this order:
+
+1. **DNS.** It asks three public resolvers (1.1.1.1, 9.9.9.9 and 8.8.8.8) for the name and for a random name under the wildcard. If they do not answer with your server's address, it prints what to fix and stops with exit code 3. Nothing else happens until DNS is right.
+2. **The proxy.** It makes sure nginx is installed and serving the challenge folder on port 80.
+3. **A staging certificate.** It asks Let's Encrypt's **staging** directory for a test certificate. A staging certificate is not trusted by browsers; it proves that the whole chain works without using the real limits.
+4. **The real certificate**, only if staging worked.
+5. **The site and the renewal timer.** It writes the nginx site, reloads nginx, and enables the renewal timer.
+
+It then proves the result: the certificate names the domain, and `https://<name>/` answers from this server.
+
+You can run it again at any time with `firstboot setup --only 13`.
+
+Apps you attach later (`firstboot domain attach`, or `firstboot app deploy --domain`) ask for their certificate **directly from the real authority**: there is no staging round, and the attempt counter described below does not apply. Check the name first with `firstboot domain check` so that you do not waste a try.
+
+## Rate limits
+
+Let's Encrypt limits how often you can ask, and counts failed attempts too. Read their [rate limits](https://letsencrypt.org/docs/rate-limits/). The installer protects you: before every call to the real authority it counts its attempts in `/var/lib/firstboot/acme-ledger.json`, and refuses to go over **4 per name per hour** or **20 per day**. A test authority is not counted. It then stops with exit code 3 and tells you how many requests it made and to wait.
+
+Each name has its own certificate (there is no wildcard certificate), so adding many app names uses many certificates. Add them one at a time and check the DNS first.
+
+## Port 80 must stay open
+
+Certificates are checked through **HTTP on port 80** (the `HTTP-01` challenge): the authority fetches a file from `http://<name>/.well-known/acme-challenge/...`. So:
+
+- Port 80 must reach your server. The installer opens it in FirstBoot's firewall, and **your provider's firewall must allow it** (and 443).
+- Do not run another web server on 80 or 443: nginx must own them.
+- If the name has an `AAAA` record, the authority may use IPv6. The address must point to this server, or be removed.
+
+## Renewal
+
+A timer, `firstboot-cert-renew.timer`, runs `firstboot cert renew` **twice a day** (around 03:00 and 15:00, with a random delay of up to an hour). The command only renews what is due, and it reloads nginx after it has checked the configuration with `nginx -t`.
+
+"Due" follows **ACME Renewal Information (ARI)** when Let's Encrypt offers it: the authority says when it wants a certificate renewed (for example, early if it has to revoke a batch), and FirstBoot follows. Without ARI, it renews when two thirds of the lifetime have passed. The renewal order tells the authority which certificate it replaces, so it counts as a renewal.
+
+```bash
+firstboot cert list      # each certificate and how many days are left
+firstboot cert renew     # renew what is due now, then reload nginx
+```
+
+`cert list` shows one line for each name, such as `shop.example.com  54 days left`. `cert renew` prints `renewed` or `not due` for each name, and exits with code 1 if one failed. Failures also show in `firstboot check`, which warns when a certificate has less than two weeks left.
+
+## See and remove names
+
+```bash
+firstboot domain list                      # names, the app that uses each, and certificate state
+firstboot domain remove shop.example.com   # stop serving a name (the app stays)
+```
+
+`domain remove` takes the name off the app and updates nginx. The app keeps running, under its other names or on the VPN.
+
+## If something goes wrong
+
+| What you see | What it means | What to do |
+|---|---|---|
+| `<name> does not point here` | The record is missing, not published yet, or points to another address. | Check the record at your DNS provider. DNS can take minutes. Run `firstboot domain check <name>` again. |
+| `the records of <name> are not right yet` (exit 3, in the installer) | Same, during step 13. | Create the records it printed, then `firstboot setup --only 13`. |
+| `this server's public address is unknown` | The server only has private addresses (NAT). | Add `--server-ip <address>`, or `public_ip` in the answers. |
+| `Certificate for <name> is not issued yet` | The app answers over `http` until it is. | Check DNS (`domain check`), that port 80 is open at your provider, and try again with `firstboot domain attach`. |
+| `N certificate requests for <name> in the last hour` (exit 3) | FirstBoot's counter stopped you before the authority's limit. | Wait an hour. Fix the cause (usually DNS) first. |
+| The authority says a name is not allowed | A `CAA` record forbids Let's Encrypt, or the name is on a blocked list. | Edit the `CAA` record to allow `letsencrypt.org`. |
+| `nginx does not serve the ACME webroot on port 80` | nginx or the firewall does not serve the challenge folder. | Run `firstboot status`, then `firstboot ports`. |
+| A certificate expired | Renewal failed for a while. | `firstboot cert renew` shows why. Check the timer with `systemctl status firstboot-cert-renew.timer`. |
+
+<Aside type="tip">
+`firstboot help domains` prints a short version of this page in the terminal.
+</Aside>
+
+Next: [Backups and restore](/FirstBoot/operate/backups/).

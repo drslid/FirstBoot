@@ -1,0 +1,172 @@
+---
+title: "Alerts"
+description: "Get told when something needs you: ntfy push notifications, e-mail through msmtp, quiet hours, the weekly summary, and the outside heartbeat that notices when the server goes silent."
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+import { Image } from 'astro:assets';
+import alerts from '../../../assets/screens/system-alerts-desktop-night.png';
+
+A server that cannot reach you is a server you will find broken by accident. FirstBoot sends alerts through two channels, **ntfy** and **e-mail**, and can ask an outside service to notice if the server stops talking at all.
+
+An alert carries counts and names you chose. It never carries a secret and never carries a domain that someone visited.
+
+<div class="screenshot"><Image src={alerts} alt="The Alerts tab: channels with a Send a test button, quiet hours, and the outside heartbeat. Demo data." widths={[640, 960, 1440]} sizes="(min-width: 50rem) 50rem, 100vw" /></div>
+
+## What sends an alert
+
+In version 0.1.0 these send alerts:
+
+| What | When | Priority |
+|---|---|---|
+| A failed **backup**, restore test or retention run | When the job fails. | Critical |
+| The **weekly summary**: the security score, how many findings, how many backup targets | Mondays around 08:30. | Normal |
+| `firstboot alert test` | When you run it. | Normal |
+| `firstboot alert send "text"` | When you or a script run it. | Normal, or critical with `--critical` |
+| The **outside heartbeat** | Silence: the outside service tells you when the pings stop. | Depends on that service |
+
+Updates waiting, bans, a certificate near its end and a service that stopped do **not** send an alert yet. Look at `firstboot status` and `firstboot check` from time to time, or ask the panel's Home screen.
+
+## Set up ntfy
+
+[ntfy](https://ntfy.sh) sends a push notification to your phone. On the public server `ntfy.sh` you need no account: a **topic** is a name, and whoever knows the name can read and publish to it. FirstBoot makes a hard-to-guess topic, so treat it like a password.
+
+<Steps>
+
+1. Install the **ntfy** app on your phone.
+2. On the server, make a random topic:
+
+   ```bash
+   sudo firstboot alert set ntfy --random-topic
+   ```
+
+   ```text
+   [ OK ] ntfy is set                                   https://ntfy.sh
+   [WARN] Your topic (shown once: subscribe to it in the ntfy app)   firstboot-3f9a1c5e7b20
+   ```
+
+   The topic above is an example. Yours is shown **once**. It is kept in `/etc/firstboot/alerts.json`, readable by root only.
+3. In the ntfy app, **subscribe** to that topic on the server `ntfy.sh`.
+4. Test it:
+
+   ```bash
+   sudo firstboot alert test --channel ntfy
+   ```
+
+   Your phone should buzz with *FirstBoot test*.
+
+</Steps>
+
+Options: `--topic <name>` uses a name you choose (letters, digits, dashes and underscores) instead of a random one, and `--server https://ntfy.example.com` uses your own ntfy server. The server address must start with `https://` (or be a local address): a message and its topic would otherwise travel in clear text. The installer can set this up for you with the answer `ntfy` set to `random`.
+
+## Set up e-mail
+
+E-mail goes through `msmtp`, which sends through an SMTP server you already have: your provider's, or a service like Mailgun or Brevo.
+
+The easiest way is the installer's answers (see [Install on a VPS](/FirstBoot/getting-started/install/#the-answers-file)): `alert_email`, `smtp_host`, `smtp_port`, `smtp_user`, `smtp_password`, `smtp_from` and `smtp_tls`. Step 17 installs `msmtp` and writes `/etc/msmtprc` (mode 0600).
+
+After the install, set the address, then give `msmtp` your relay:
+
+```bash
+sudo apt install msmtp
+sudo firstboot alert set email --to me@example.com
+sudoedit /etc/msmtprc
+```
+
+`firstboot alert set email` only records the address. It does not install `msmtp` or write the relay settings. A minimal `/etc/msmtprc` looks like this (example values):
+
+```ini
+defaults
+auth on
+tls on
+tls_starttls on
+tls_trust_file /etc/ssl/certs/ca-certificates.crt
+syslog on
+
+account default
+host smtp.example.com
+port 587
+from alerts@example.com
+user alerts@example.com
+password the-smtp-password
+```
+
+Keep it private: `sudo chmod 600 /etc/msmtprc`. Then test:
+
+```bash
+sudo firstboot alert test --channel email
+```
+
+<Aside type="tip">
+After you set a channel with `firstboot alert set`, run `sudo firstboot setup --only 17` once. It installs the timers that send held alerts and the weekly summary, which the `set` command does not.
+</Aside>
+
+## Quiet hours
+
+By default **critical alerts always go through, and the others wait** between 22:00 and 08:00, the server's local time. Held alerts are sent together, in one message, about 15 minutes after the quiet hours end.
+
+```bash
+firstboot alert quiet 22:00-08:00     # the default; the range may cross midnight
+firstboot alert quiet 23:30-07:00
+firstboot alert quiet off             # no quiet hours
+firstboot alert flush                 # send what was held now (once the quiet hours are over)
+```
+
+The panel has the same two fields under **System**, **Alerts**.
+
+## Look at the settings
+
+```bash
+firstboot alert status
+```
+
+On a server with no channel yet, it prints:
+
+```text
+[SKIP] ntfy                                            not set: firstboot alert set ntfy --random-topic
+[SKIP] e-mail                                          not set: firstboot alert set email --to you@example.com
+[ OK ] Quiet hours                                     22:00-08:00
+[WARN] no channel is set, so nothing can reach you     set one up first
+```
+
+It never prints the topic. The command exits with code 1 while no channel is set.
+
+## The outside heartbeat
+
+A server cannot tell you that it has died. The **heartbeat** turns this around: every 5 minutes the server fetches a web address that you got from an outside monitoring service, and that service alerts you when the fetches **stop**.
+
+<Steps>
+
+1. Create a check at an outside service. [healthchecks.io](https://healthchecks.io) is one; it gives you a ping address, and lets you choose how late a ping may be before it tells you. Use any service that accepts a plain `https` request.
+2. Put the address in the answers file as `heartbeat_url` and run the installer step again:
+
+   ```bash
+   sudo firstboot setup --only 17 --answers /root/answers.json
+   ```
+
+   ```json
+   { "extra": { "heartbeat_url": "https://hc-ping.com/your-check-uuid" } }
+   ```
+
+3. Check that the timer runs: `systemctl list-timers firstboot-heartbeat.timer`.
+
+</Steps>
+
+The address must be `https`. It is kept in `/etc/firstboot/heartbeat.env` (root only), not in the unit file or on a command line. The ping carries no data. There is no `firstboot alert` command for the heartbeat in 0.1.0: it is set up by the installer.
+
+## Weekly summary
+
+Every Monday around 08:30 you get one message: *Security score 92/100, 3 to look at. Backup targets: 2. Open the panel for the details.* It uses the same channels and the quiet hours.
+
+## If something goes wrong
+
+| What you see | What to check |
+|---|---|
+| `Test to ntfy failed` | The server must reach `ntfy.sh` over `https`. Look at the reason on the line. The topic is hidden from error messages. |
+| Nothing arrives on the phone | Subscribe to the **same topic on the same server** in the ntfy app. |
+| `msmtp is not installed (apt install msmtp)` | Install it. |
+| `Test to email failed` | The relay's address, port, user or password in `/etc/msmtprc` is wrong. `msmtp` logs to the system journal: `journalctl -t msmtp`. |
+| Alerts only arrive in the morning | They were held by the quiet hours. Critical ones are never held. |
+| `no channel is set, so nothing can reach you` | Set one: `firstboot alert set ntfy --random-topic`. |
+
+Next: [Incidents and lockdown](/FirstBoot/operate/incidents/).

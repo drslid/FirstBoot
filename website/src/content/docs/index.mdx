@@ -1,0 +1,85 @@
+---
+title: FirstBoot
+description: Turn a blank VPS into a locked-down, app-ready server. Guided installation, a private panel, CrowdSec, WireGuard and an MCP server.
+template: splash
+hero:
+  tagline: Turn a blank VPS into a locked-down, app-ready server. Free, open source and self-hosted.
+  image:
+    file: ../../assets/logo.svg
+    alt: FirstBoot, a power symbol whose stem is a terminal cursor
+  actions:
+    - text: Install on a VPS
+      link: getting-started/install/
+      icon: right-arrow
+    - text: Try it on your computer
+      link: getting-started/try-it/
+      variant: secondary
+    - text: View on GitHub
+      link: https://github.com/drslid/FirstBoot
+      icon: external
+      variant: minimal
+---
+
+import { Card, CardGrid } from '@astrojs/starlight/components';
+import { Image } from 'astro:assets';
+import home from '../../assets/screens/home-desktop-night.png';
+import journey from '../../assets/journey.png';
+import architecture from '../../assets/architecture.png';
+
+<div class="install-line">
+
+```bash
+curl -fsSL https://github.com/drslid/FirstBoot/releases/latest/download/install.sh | sh
+```
+
+</div>
+
+FirstBoot is one Rust program for one Ubuntu or Debian VPS. It hardens the machine, gives you a private WireGuard network with ad blocking, runs your apps as containers behind nginx with automatic HTTPS, and stays on the server as a small private panel, a command line and an MCP server. You or an AI assistant you trust can look after the server without ever exposing an administration page to the internet.
+
+:::caution[Alpha software]
+FirstBoot has not been audited. Try it on a throwaway VPS first, and keep your provider's own firewall in front of it.
+:::
+
+<div class="screenshot"><Image src={home} alt="The FirstBoot panel home screen: one sentence about the server, what needs attention, the apps and the devices" widths={[640, 960, 1440]} sizes="(min-width: 50rem) 50rem, 100vw" /></div>
+
+## What you get
+
+<CardGrid>
+  <Card title="A guided, resumable install" icon="rocket">
+    About twenty minutes, one command. Every dangerous step has an automatic undo, a second run changes nothing, and a dropped connection resumes where it stopped.
+  </Card>
+  <Card title="Locked down by default" icon="approve-check">
+    SSH with keys only, a default-drop firewall, kernel settings that reboot a frozen VPS, and CrowdSec with its firewall bouncer on every size of server, 1 GB included.
+  </Card>
+  <Card title="A private network" icon="setting">
+    WireGuard with one QR code per device and guests that expire, and Blocky ad blocking you can see per device. Every administration page lives on the VPN only.
+  </Card>
+  <Card title="Apps in containers" icon="seti:docker">
+    Deploy a catalogue app, a Compose file or an image in one command. nginx and HTTPS certificates are handled for you, and a bad update rolls back by itself.
+  </Card>
+  <Card title="A small private panel" icon="laptop">
+    Five entries in plain words, a command palette and undo instead of confirmations. It idles at about 4 MB of memory and ships inside one binary.
+  </Card>
+  <Card title="An MCP server" icon="puzzle">
+    ChatGPT, Claude and other assistants can read the server and deploy with your approval, through one hardened endpoint (OAuth 2.1) and an audit log.
+  </Card>
+</CardGrid>
+
+## The installer in one picture
+
+What the installer needs from you, step by step. Green: you provide something. Amber: it waits for you. Blue and dashed: optional. Grey: automatic.
+
+<div class="screenshot"><Image src={journey} alt="Diagram of the installer's steps: preflight, secure the base, private access, apps and names, panel and extras" widths={[480, 720, 974]} sizes="(min-width: 50rem) 50rem, 100vw" /></div>
+
+## How the pieces fit
+
+<div class="screenshot"><Image src={architecture} alt="Internet traffic reaches nginx on ports 80 and 443 and your containers; devices on the WireGuard network reach the panel, Blocky and SSH; an AI assistant reaches the MCP endpoint through OAuth" widths={[640, 960, 1200]} sizes="(min-width: 50rem) 50rem, 100vw" /></div>
+
+Only the web ports, WireGuard, SSH and the MCP endpoint are public. Read the [architecture](reference/architecture/) and the [security model](reference/security/).
+
+## Start here
+
+- **New to FirstBoot?** [Overview](getting-started/overview/), then [Install on a VPS](getting-started/install/).
+- **Want to see it first?** [Try it on your computer](getting-started/try-it/) with Docker, or look at [the panel](operate/panel/).
+- **Ready to deploy?** [Your first app](guides/first-app/) takes two minutes.
+- **Using an AI assistant?** [Connect ChatGPT or Claude](operate/mcp/).

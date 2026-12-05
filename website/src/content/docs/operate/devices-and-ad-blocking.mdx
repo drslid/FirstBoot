@@ -1,0 +1,199 @@
+---
+title: "Devices and ad blocking"
+description: "Add phones and laptops to your private WireGuard network, give guests access that expires, understand split and full tunnels, control ad blocking, and know what the owner can see about each device."
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+import { Image } from 'astro:assets';
+import devices from '../../../assets/screens/network-devices-desktop-night.png';
+import adBlocking from '../../../assets/screens/network-ad-blocking-desktop-night.png';
+import adBlockingAdvanced from '../../../assets/screens/network-ad-blocking-advanced-desktop-night.png';
+import adBlockingPhone from '../../../assets/screens/network-ad-blocking-phone-night.png';
+import activity from '../../../assets/screens/network-activity-desktop-night.png';
+
+Your server has a private network. Each phone, laptop or tablet you add gets its own WireGuard key, a fixed address and a QR code. That network is how you reach the panel, and it is also where ad blocking happens: every device's DNS goes through the server.
+
+## How it fits together
+
+| What | Value |
+|---|---|
+| The VPN network | `10.44.0.0/24` (the `vpn_subnet` answer can change it). |
+| The server on the VPN | `10.44.0.1`. The panel, Blocky and SSH-through-the-VPN answer here. |
+| A device | Its own address in that network, a private key that stays on the device, and a preshared key. |
+| WireGuard port | UDP 51820 (the `vpn_port` answer can change it). It must be open at your provider's firewall too. |
+| DNS | Blocky, on `10.44.0.1:53`. Devices use it automatically. |
+
+The first device, `phone`, is made by the installer. You add the others with `firstboot vpn add`.
+
+<div class="screenshot"><Image src={devices} alt="The Devices tab of the Network screen: name, owner, tunnel type, address, last handshake and traffic. The panel shows demo data." widths={[640, 960, 1440]} sizes="(min-width: 50rem) 50rem, 100vw" /></div>
+
+## Add a device
+
+<Steps>
+
+1. On the server, add the device:
+
+   ```bash
+   sudo firstboot vpn add "Laptop"
+   ```
+
+   The name is turned into lowercase letters, digits and dashes, 24 at most: `"My Laptop"` becomes `my-laptop`, and other characters are dropped. `firstboot vpn list` shows the result. FirstBoot makes the keys, gives the device the next free address and shows a **QR code in the terminal**.
+
+2. On a phone, open the WireGuard app, choose **Add a tunnel**, then **Scan from QR code**. On a computer, copy the configuration into a new empty tunnel:
+
+   ```bash
+   sudo cat /etc/firstboot/devices/laptop.conf
+   ```
+
+   The file holds the device's private key. Treat it like a password.
+
+3. Switch the tunnel on, then check it from the server:
+
+   ```bash
+   sudo firstboot vpn list
+   ```
+
+   It shows each device with its address, its last handshake and its traffic. A device that never connected has no handshake.
+
+</Steps>
+
+If FirstBoot cannot work out the server's public address, give it: `firstboot vpn add "Phone" --endpoint vpn.example.com:51820`.
+
+Other commands:
+
+| Command | What it does |
+|---|---|
+| `firstboot vpn qr <name>` | Shows a device's QR code again. |
+| `firstboot vpn rename <old> <new>` | Renames a device. |
+| `firstboot vpn revoke <name>` | Cuts the device off at once and deletes its keys. |
+| `firstboot vpn prune` | Removes guests whose time is over (a timer runs it every hour). |
+
+<Aside type="note">
+The panel also has an **Add a device** form (under **Network**, **Devices**). In 0.1.0 it passes options the `firstboot vpn add` command does not have yet, so use the command line. See [what works in the panel](/FirstBoot/operate/panel/#what-works-on-a-real-server-in-010).
+</Aside>
+
+## Guests that expire
+
+For a visitor, add a device that stops working by itself:
+
+```bash
+sudo firstboot vpn add "Visitor" --guest 7d
+```
+
+The duration is at least one hour (`24h`, `7d`). A timer removes the device when its time is over, and `firstboot vpn list` shows *guest, ends in 3 h*. You can revoke it earlier. The visitor sees the same ad blocking as everybody else, and the same recording of what they look up: tell them (see [below](#what-the-owner-can-see)).
+
+## Split tunnel or full tunnel
+
+| | Split tunnel (default) | Full tunnel (`--full-tunnel`) |
+|---|---|---|
+| What goes through the VPN | Only traffic for the VPN network (`10.44.0.0/24`), and the device's DNS. | All of the device's traffic. |
+| The rest of the device's internet use | Goes out as usual, from the device's own connection. | Is meant to leave from your server. |
+| Use it for | Reaching the panel and your private apps, with ad blocking. | A device that must send everything through your server. |
+
+DNS always goes through the server, in both modes. That is why ad blocking works on a split tunnel.
+
+<Aside type="caution" title="Full tunnel in 0.1.0">
+`--full-tunnel` makes the device send all its traffic to the server. As far as the code shows, FirstBoot does **not** set up forwarding and NAT for it: the server's WireGuard configuration has no NAT rules, and the project's own test says "no NAT: the VPN only reaches the server". A full-tunnel device would then not reach the internet through your server unless you add forwarding and masquerading yourself. This has not been tested on a real server. Use split tunnel unless you know how to set that up.
+</Aside>
+
+## Ad blocking
+
+Blocky answers every DNS question from your devices. A name on a block list is answered with `0.0.0.0` and the page does not load. Everything else is forwarded, over TLS, to Quad9 and Cloudflare (the `dns_upstreams` answer changes them).
+
+The block lists depend on the profile:
+
+| Profile | Lists |
+|---|---|
+| `lite` | OISD small: ads, trackers and malware, made not to break sites. |
+| `standard` | OISD big: a wider set. |
+| `full` | OISD big and HaGeZi Pro. |
+
+Blocky refreshes its lists every 24 hours. The catalogue holds `oisd-small`, `oisd-big`, `hagezi-pro` and `stevenblack`. OISD's lists carry wildcards, so a blocked name also blocks its subdomains; the HaGeZi and StevenBlack lists block exact names only. To use other lists, set `blocky_lists` in the [answers file](/FirstBoot/getting-started/install/#the-answers-file) and run `firstboot setup --only 10`.
+
+<div class="screenshot"><Image src={adBlocking} alt="Ad blocking in the panel: blocking is on, block lists with switches, allowed and blocked sites, and why was this blocked. Demo data." widths={[640, 960, 1440]} sizes="(min-width: 50rem) 50rem, 100vw" /></div>
+
+### Everyday commands
+
+```bash
+firstboot block status                    # is blocking on?
+firstboot block pause 30m                 # switch it off for a while (5m by default, 24h at most)
+firstboot block resume                    # switch it on again
+firstboot block why ads.example.net       # why is this blocked, and which list holds it?
+firstboot block allow cdn.example.com     # always allow a site
+firstboot block deny tracker.example.org  # always block a site
+firstboot block lists                     # the lists and their groups
+firstboot block log -f                    # the latest lookups, live
+```
+
+`block allow` and `block deny` take `--remove` to undo. `block log` takes `--client <device>` to show one device and `-n <lines>` for how many.
+
+### A site is broken: what to do
+
+<Steps>
+
+1. Ask why: `firstboot block why the-site.example`. It says whether a list blocks it, which group, and which rule matched. It also prints the command to allow it.
+2. To test quickly, switch blocking off for five minutes with `firstboot block pause`, and try again. If the site works now, a block list was the cause.
+3. Allow the name the page needs (often a second name, a content network). Then `firstboot block resume`.
+
+</Steps>
+
+<Aside type="caution" title="Allow and block lists in 0.1.0">
+`firstboot block allow` and `block deny` save the name in `/etc/firstboot/blocky/allowlist.txt` or `denylist.txt`. The Blocky configuration the installer writes reads two other files: `/etc/blocky/lists/custom-allow.txt` and `/etc/blocky/lists/custom-deny.txt`. FirstBoot notices and prints *Blocky's configuration does not use ...* with exit code 1, and the change has no effect. Until the two are joined, put the name (one per line, or `*.example.com` for a name and its subdomains) in the file Blocky reads, then reload the lists:
+
+```bash
+echo "cdn.example.com" | sudo tee -a /etc/blocky/lists/custom-allow.txt
+sudo curl -fsS -X POST http://127.0.0.1:4000/api/lists/refresh
+```
+
+This comes from the configuration the installer writes, and has not been tried on a real server.
+</Aside>
+
+The panel's **Ad blocking** screen does the same on a phone or a computer:
+
+<div class="phones">
+  <div class="screenshot"><Image src={adBlockingPhone} alt="Ad blocking on a phone: on, pause for 5, 30 or 60 minutes, and the block lists" widths={[390, 780]} sizes="15rem" /></div>
+</div>
+
+<div class="screenshot"><Image src={adBlockingAdvanced} alt="The advanced view of ad blocking, with more detail on each list" widths={[640, 960, 1440]} sizes="(min-width: 50rem) 50rem, 100vw" /></div>
+
+In 0.1.0 the panel's controls to add, remove and switch lists need commands that `firstboot` does not have yet. See [what works in the panel](/FirstBoot/operate/panel/#what-works-on-a-real-server-in-010).
+
+### Devices added after the install
+
+Blocky writes the name of a device in its log from a list it was given when step 10 ran. A device you add later appears by its address until you run `firstboot setup --only 10`, which writes all the names again.
+
+## What the owner can see
+
+Because every device's DNS goes through your server, **you can see which names each device looks up**, and when. This is how per-device activity works, and it is how ad blocking can tell you what it blocked. It is also personal information.
+
+What is recorded, for every device on the VPN:
+
+- the time, the device (its name or VPN address), the name that was looked up (such as `www.example.com`) and the result (allowed, blocked, answered from the cache, an error);
+- how long the answer took.
+
+It does not record what was said on a page, only that a name was looked up. Blocky keeps one file per device in `/var/log/blocky`. The configuration the installer writes deletes them after **14 days**. The command line help says 30 days, and the panel says the same: that is the text of the plan. The file settings are what counts.
+
+Who can read it:
+
+- **You**, as the owner: in the panel under **Network**, **Activity**, with `firstboot block log` and in the files (root only).
+- **Panel users with the owner or viewer role.** A viewer can look at every screen, including the activity log, but changes nothing. A deployer sees only apps. Give the viewer role with that in mind.
+- **AI assistants** cannot: the MCP server may ask why a site is blocked and list devices, but it has no command to read the query log.
+- Alerts never carry a visited domain.
+
+<div class="screenshot"><Image src={activity} alt="The Activity tab: queries over time, the top devices, sites and blocked sites, and a live log. Demo data." widths={[640, 960, 1440]} sizes="(min-width: 50rem) 50rem, 100vw" /></div>
+
+<Aside type="tip" title="Tell the people who use your VPN">
+Before you give someone a device, tell them in plain words. For example: *"This VPN sends your DNS lookups through my server. I can see which site names your device looks up, and I keep that for security for two weeks. I do not see what you read or send. Ask me if you want to stop using it."* You are responsible for your provider's terms, local law and the activity logs of the devices on your VPN. If you do not want to see what someone looks up, do not give them a device.
+</Aside>
+
+## If something goes wrong
+
+| What you see | What to check |
+|---|---|
+| A device never connects, and `vpn list` shows no handshake | UDP port 51820 must be open at your provider's firewall. The server's public address in the QR code must be right (`vpn add --endpoint`). The device's clock must be correct. |
+| The tunnel is on, but names do not resolve | `firstboot status` says whether Blocky runs. `firstboot logs blocky` shows its journal. Port 53 on `10.44.0.1` must be Blocky's. |
+| One site is broken | `firstboot block why <site>`, then allow it. |
+| Everything is slow after a long pause | `firstboot block status`: a pause ends by itself, but check that blocking is on. |
+| You lost a phone | `sudo firstboot vpn revoke <name>`. It cuts the device off and deletes its keys. |
+
+Next: [Domains and certificates](/FirstBoot/operate/domains-and-certificates/).

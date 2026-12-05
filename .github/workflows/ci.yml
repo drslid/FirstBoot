@@ -43,8 +43,23 @@ jobs:
       - run: pnpm --dir web check
       - run: pnpm --dir web build
 
+  website:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: website/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: website/pnpm-lock.yaml
+      - run: pnpm --dir website install --frozen-lockfile
+      - run: pnpm --dir website build
+
   sandbox:
-    # Starts the real installer in an Ubuntu container with systemd as PID 1 (docs/TRY.md)
+    # Starts the real installer in an Ubuntu container with systemd as PID 1 (website: getting-started/try-it)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

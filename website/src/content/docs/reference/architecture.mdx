@@ -1,0 +1,180 @@
+---
+title: "Architecture"
+description: "The components of a FirstBoot server, who runs as which user, the sockets and ports, the root helper's allowlist, the main data flows, and the step contract that makes the installer safe to interrupt."
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import { Image } from 'astro:assets';
+import architecture from '../../../assets/architecture.png';
+
+FirstBoot is one set of Rust programs, built from one workspace, that turns one Ubuntu or Debian VPS into a hardened server. This page describes what runs on the machine after the installer finishes, who runs it, how the parts talk to each other and how the installer itself is built.
+
+<div class="screenshot"><Image src={architecture} alt="Internet traffic reaches nginx on ports 80 and 443 and your containers; devices on the WireGuard network reach the panel, Blocky and SSH; an AI assistant reaches the MCP endpoint through OAuth" widths={[640, 960, 1200]} sizes="(min-width: 50rem) 50rem, 100vw" /></div>
+
+## Components
+
+| Component | Program | Runs as | Listens on |
+|---|---|---|---|
+| Command line and installer | `firstboot` | the user who runs it (root for `setup`) | nothing |
+| Root helper | `firstboot-helper serve` | root | Unix socket `/run/firstboot/helper.sock` |
+| Private panel | `firstboot-server` | `firstboot-panel` | Unix socket `/run/firstboot-panel/panel.sock` |
+| MCP server | `firstboot-mcp serve` | `firstboot-mcp` | Unix socket `/run/firstboot-mcp/mcp.sock` |
+| Reverse proxy | nginx (the distribution's package) | root master, `www-data` workers | 80 and 443 on every address; port 80 on the VPN address for the panel |
+| Defence | CrowdSec engine and nftables bouncer (vendor packages) | the packages' own units | the engine's local API on loopback |
+| Private network | WireGuard (`wg-quick@wg0`, in the kernel) | kernel | UDP 51820 (default) |
+| DNS filter | Blocky | `blocky` | the VPN address and loopback, port 53; its API on `127.0.0.1:4000` |
+| Container engine | Kiri (`kiri-lite`), or Docker Engine as the fallback | the engine's own units | loopback for the web ports of apps |
+| Certificates | `firstboot cert renew`, run by a timer | root | nothing (it answers HTTP-01 through nginx) |
+| Backups | restic, run by timers | root | nothing |
+
+The panel, the MCP server and the helper are separate binaries in the same release archive. The panel serves its Svelte interface from inside its own binary. Neither the panel nor the MCP server listens on a TCP port: nginx reaches their sockets, and the panel refuses to start on any address except loopback.
+
+## One command, three callers
+
+The command line is the one contract. The panel and the MCP server do not link the command code: each runs `firstboot --json --plain <words>` as a short-lived child process and reads one JSON object per line. That keeps the resident servers small, and a command that fails cannot take a server down. The same words work in a shell, in the panel and in an MCP tool.
+
+On an installed server, the two servers do not start `firstboot` themselves. Their `--firstboot-bin` points to `firstboot-helper-run`, a link to the helper's client, which sends the same words to the root helper over its socket and relays the JSON lines and the exit code unchanged.
+
+## The root helper
+
+Neither the panel nor the MCP server runs as root, and neither holds a capability. Whatever has to change the machine goes through `firstboot-helper`, a small root daemon.
+
+| Property | Value |
+|---|---|
+| Socket | `/run/firstboot/helper.sock`, mode `0660`; the folder is `0750`; both `root:firstboot-helper` |
+| Who may connect | the group `firstboot-helper`, which holds only the two service users |
+| Identity | the user id of the peer (`SO_PEERCRED`), mapped to `panel` or `mcp`; anyone else, root included, is refused |
+| What it runs | `firstboot --json --plain <words>` as root, with no shell, a cleared environment (only `PATH` and `LANG=C`) and a fixed working folder with nothing in it |
+| Allowlist | a table in code, one list per identity: 57 entries for the panel, 24 for the MCP server (a strict subset, checked by a test) |
+| Words | every word must fit its shape (names, domains, addresses, ports, durations, image references); `--flag=value`, short flags, `--root`, `--answers`, `--allow-unsafe` and `--ignore-memory` are on no list |
+| Never allowed | `setup`, `lockdown`, `domain`, `cert`, `ssh`, `doctor`, `app remove`, `app shell`, `backup restore` and anything not listed |
+| Limits | 60 s per command, 900 s for deploys, updates, rollbacks and backups; 4 commands at once and one change per command group; 1 MiB of output |
+| Audit | `/var/log/firstboot/helper.log`, mode `0600`, one JSON line per request, refused ones included, secrets cut out |
+
+If the helper is down, a command that only reads (`status`, `ports`, `app list`) still runs as the calling user. Anything that changes the machine fails with "helper unavailable". The panel then answers with a 503 and keeps showing data.
+
+The helper is a root process and says so: its own unit has only light systemd hardening. The protection is the allowlist, not the sandbox. The full reasoning is in [ADR 0006](https://github.com/drslid/FirstBoot/blob/main/docs/adr/0006-root-helper.md).
+
+## Sockets and ports
+
+| Where | Who can reach it |
+|---|---|
+| `/run/firstboot/helper.sock` | the panel and MCP users only |
+| `/run/firstboot-panel/panel.sock` | nginx (`www-data` is in the panel's group) |
+| `/run/firstboot-mcp/mcp.sock` | nginx (`www-data` is in the MCP group) |
+| `10.44.0.1:80` (nginx) | VPN devices; any other source gets 403 |
+| `mcp.<your domain>:443` (nginx) | the internet, behind OAuth |
+
+The full table of ports, with the firewall rule for each, is on [Ports and network](/FirstBoot/reference/ports/).
+
+## Data flows
+
+### Install
+
+1. `install.sh` downloads the release archive and `SHA256SUMS`, checks the checksum, and puts the binaries in `/usr/local/bin`.
+2. It runs `firstboot setup`. The runner takes the lock and goes through steps 00 to 20 (see below).
+3. Dangerous steps (SSH, firewall) arm a dead-man's switch first, then ask for a second login.
+4. Step 14 starts the helper, the panel and the MCP server, in that order, and waits for the first owner to sign up with a setup token.
+5. Step 20 prints the receipt and writes the recovery sheet.
+
+### App deploy
+
+1. `firstboot app deploy` reads the source: a catalogue id, a Compose file or an image.
+2. It analyses the stack and refuses privileged containers, host namespaces, engine sockets and host mounts (unless `--allow-unsafe`).
+3. It adds the defaults (memory limit, `no-new-privileges`, ports bound to loopback) and checks that the memory fits.
+4. It saves the old stack and the data folder, writes `/srv/apps/<name>/stack.yml`, pulls the images and pins them by digest.
+5. It runs `compose up`, waits for the health check, and rolls back to the previous stack if the app is not healthy.
+6. With a domain, it writes `/etc/nginx/conf.d/firstboot-apps/<app>.conf`, asks `firstboot-acme` for a certificate, runs `nginx -t` and reloads.
+
+### Panel action
+
+1. The browser sends a change to the panel through nginx on the VPN address.
+2. The panel checks the session, the role and the `Origin` header, and validates every argument against a schema.
+3. It calls `firstboot-helper-run --json --plain <words> --yes`.
+4. The helper checks the words against the panel's allowlist and runs `firstboot` as root.
+5. The JSON lines come back unchanged; the panel writes its own audit line.
+
+### MCP call
+
+1. An assistant calls `https://mcp.<domain>/mcp` with an OAuth access token. nginx applies the vendor address list and a rate limit.
+2. The MCP server checks the token, the role, the scope and the arguments, then the rate limits.
+3. A dangerous tool stops with `approval_required`. The owner approves with a second factor, and the assistant repeats the call with the approval id.
+4. The server runs the mapped command through the helper (`--yes` or `--dry-run`), redacts the result and writes an audit line.
+
+The tools, scopes and limits are on [MCP tools and safety](/FirstBoot/reference/mcp/).
+
+## The journey: steps 00 to 20
+
+| Id | Step | Risk | What it does |
+|---|---|---|---|
+| 00 | Preflight | safe | Reads the machine, refuses what cannot be made safe, picks the profile |
+| 01 | Session safety | safe | Lock against a second installer, private state and log folders |
+| 02 | System baseline | safe | Hostname, time, base packages, journald limits, zram, slimming, unattended upgrades |
+| 03 | Admin user | careful | Keeps or creates the admin user and installs the SSH keys |
+| 04 | SSH hardening | dangerous | Key-only login, one user, confirmed by a second login |
+| 05 | Firewall | dangerous | The `inet firstboot` nftables table, drop by default |
+| 06 | Kernel hardening | careful | `sysctl` settings, reboot on a wedged machine |
+| 07 | Exceptions | careful | The first set of addresses that are never banned |
+| 08 | Defence | careful | CrowdSec and its firewall bouncer, tuned to the profile |
+| 09 | WireGuard | careful | `wg0`, the first device and its QR code |
+| 10 | Private DNS | safe | Blocky on the VPN address |
+| 11 | Runtime | careful | Kiri, or Docker Engine as the fallback, with a conformance check |
+| 12 | Reverse proxy | careful | nginx, the ACME webroot, the VPN-only admin listener |
+| 13 | Domain | careful | DNS check, deSEC or your own domain, the first certificate |
+| 14 | Panel and MCP | careful | Helper, panel and MCP server, the first owner |
+| 15 | Skipped items | safe | One list of what you skipped |
+| 16 | Backups | careful | restic to the targets you named |
+| 17 | Alerts | safe | ntfy, e-mail, quiet hours, heartbeat |
+| 18 | Audit | safe | The first security check, kept as a baseline |
+| 19 | SSH through the VPN only | dangerous | Optional: closes public SSH, with a confirmation from a new VPN session |
+| 20 | Summary | safe | The receipt and the recovery sheet |
+
+## The step contract
+
+Every step implements the same four functions.
+
+| Function | Must |
+|---|---|
+| `check` | Answer "is this already done?" with the evidence to show. Cheap and free of side effects. |
+| `apply` | Do the work. Safe to run again after a kill in the middle. |
+| `verify` | Prove the result against the real system, not against what was written. |
+| `rollback` | Put back what `apply` changed. |
+
+The runner (`run_steps`) follows these rules:
+
+1. It loads `/var/lib/firstboot/state.json`.
+2. For each step it runs `check`. If the step is done, it prints `[ OK ]` with the evidence and moves on. A second run therefore changes nothing.
+3. With `--dry-run` it prints what it would apply and stops there.
+4. Otherwise it marks the step `running` and saves the state, then runs `apply` and `verify`.
+5. On success it marks the step `done` with its evidence.
+6. On failure it prints the reason and sets the exit code from the error type.
+
+| Error | Exit code | State | Rollback |
+|---|---|---|---|
+| Refused by a safety rule | 4 | `failed` | no, nothing was changed |
+| Waiting for you (a QR code, a DNS record, a login) | 3 | `waiting` | no |
+| Failed | 1 | `failed` | yes, `rollback` runs |
+
+The state file is written to a temporary name and renamed, with mode `0600`. If the process is killed, the step stays `running`. The next `firstboot setup` runs its `check` again, and `apply` picks up from whatever is on disk. `firstboot setup --only <id>` and `--until <id>` run part of the journey.
+
+### Files go through one function
+
+Steps and commands write host files through the context (`ctx.write_file`). It writes to a temporary name and renames, so no reader sees half a file. It saves the original once under `/var/lib/firstboot/backups`, or records that the file did not exist. `firstboot undo` uses that copy to put back the most recently changed file. Because every path goes through `ctx.path`, the tests run the same code on a temporary root.
+
+### The dead-man's switch
+
+Before a change that can lock you out (SSH, firewall), the step saves the files and arms a revert script, started by a transient systemd timer after five minutes and by a boot unit if the machine restarts first. A second, new login that works cancels it. Without that login, the old files come back. `firstboot lockdown` and `firstboot ssh vpn-only` use the same idea, with 10 and 5 minutes.
+
+## Sandbox mode
+
+A privileged Docker container shares the host's kernel, so FirstBoot must not write host-wide settings there. With `FIRSTBOOT_SANDBOX=1`:
+
+- Preflight accepts Docker and Podman containers only, and refuses sandbox mode on a machine that is not a container. Without the variable, FirstBoot refuses to run in a container.
+- Kernel settings (`kernel.*`, `vm.*`), zram, swap and the time service are reported and never written.
+- Everything else runs for real: SSH, the nftables table, CrowdSec, WireGuard, nginx, the panel.
+
+`scripts/sandbox` starts a throwaway Ubuntu, Debian or Alpine container with systemd as PID 1 and runs the installer in it. Alpine has no systemd, so the installer must refuse there (exit code 4). The sandbox cannot prove kernel hardening, reboot behaviour, memory limits or real public exposure: those need a KVM VM. See [Status and scope](/FirstBoot/project/status/).
+
+<Aside type="note" title="Where to go next">
+The security consequences of this layout are on [Security model](/FirstBoot/reference/security/). The files each step creates are on [Files and paths](/FirstBoot/reference/files/).
+</Aside>

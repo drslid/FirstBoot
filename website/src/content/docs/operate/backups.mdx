@@ -1,0 +1,198 @@
+---
+title: "Backups and restore"
+description: "What FirstBoot backs up, where it can send backups, the key you must keep, the schedule and retention, the backup commands, the monthly restore test, and how to restore what exists in 0.1.0."
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+import { Image } from 'astro:assets';
+import backups from '../../../assets/screens/system-backups-desktop-night.png';
+import backupsPhone from '../../../assets/screens/system-backups-phone-night.png';
+
+A backup nobody tested is a hope. FirstBoot makes encrypted backups with [restic](https://restic.net), sends them to one or more places away from the server, and restores one into a scratch folder every month to prove that they work.
+
+<Aside type="caution" title="Be clear about restoring">
+FirstBoot 0.1.0 has no single command that rebuilds a whole server from a backup. There is no `firstboot restore`. What exists is `firstboot backup restore`, which puts files from a snapshot into a folder (or back in place), and a monthly test that proves the backup can be read. The section [How to restore](#how-to-restore) says exactly what you can do, and what is still manual.
+</Aside>
+
+<div class="screenshot"><Image src={backups} alt="The Backups tab: each target with its last backup and last restore test, Back up now, and the reminder about the encryption key. Demo data." widths={[640, 960, 1440]} sizes="(min-width: 50rem) 50rem, 100vw" /></div>
+
+## What is backed up
+
+| Included | What it holds |
+|---|---|
+| `/etc/firstboot` and `/var/lib/firstboot` | FirstBoot's settings, state and secrets: devices, exceptions, the MCP registry, your certificates and their keys, the vault. |
+| `/etc/wireguard` | The VPN server's key and its devices. |
+| `/etc/blocky` | Ad blocking's configuration and your own lists. |
+| `/etc/nginx/conf.d/firstboot-apps` | The proxy files of your apps. |
+| `/srv/apps` | Your apps: each one's `stack.yml`, its `.env` and its **data** under `/srv/apps/<name>/data`. |
+| `/var/lib/firstboot-panel`, `/var/lib/firstboot-mcp` | The panel's users and the MCP server's state. Added by the installer's backup step. |
+
+Only the folders that exist are saved. The backup key itself (`/var/lib/firstboot/vault/backup.pass`) is **excluded**.
+
+**Not included:** the operating system and its packages, container images (they are pulled again), and anything an app stores **outside** `/srv/apps/<name>/data`.
+
+An app can ask to run a command before the backup. A database app, for example, can dump its data first, so that the copy is consistent. If that command fails, the backup goes on, and the run ends with a warning and exit code 1.
+
+A backup holds secrets: VPN private keys, the panel's password hashes and your apps' `.env` files. That is why it is encrypted before it leaves the server.
+
+## Where backups go: targets
+
+You can have as many targets as you like. Each is a separate copy.
+
+| Target | Repository address | You also need |
+|---|---|---|
+| **SFTP** (another server, a NAS, a storage box) | `sftp:user@host:/path` | To install a public key on that account (see below). |
+| **Cloudflare R2**, or any S3-compatible storage | `s3:https://ACCOUNT.r2.cloudflarestorage.com/my-bucket` | A bucket, and an access key and secret that can read and write objects **in that bucket only**. |
+| **A folder on this machine** | `/mnt/usb/backups` (an absolute path) | The folder. A mounted disk is better than the same disk. |
+| **Google Drive**, through rclone | `rclone:drive:firstboot` | An rclone remote that you set up first. Installer only, see below. |
+
+A folder on the same disk does not protect you from a failed disk. Keep at least one target on another machine or service.
+
+### Add a target
+
+The installer takes targets in the `backup_target` answer (see [Install on a VPS](/FirstBoot/getting-started/install/#the-answers-file)). Later, use `firstboot backup targets add <name> <address>`:
+
+<Steps>
+
+1. **SFTP.**
+
+   ```bash
+   sudo firstboot backup targets add offsite sftp:backup@storage.example.com:/srv/firstboot
+   ```
+
+   FirstBoot makes a key for backups (`/var/lib/firstboot/vault/backup_ed25519`), pins the other server's host key, and prints the **public key**. Add that key to the `authorized_keys` of the `backup` account on the other server, restricted to the backup folder if you can. Run the same command again: it creates the repository.
+
+2. **Cloudflare R2.** Create a bucket and an API token limited to that bucket with object read and write. Then:
+
+   ```bash
+   sudo firstboot backup targets add r2 s3:https://ACCOUNT.r2.cloudflarestorage.com/my-bucket --access-key-id KEYID
+   ```
+
+   The secret key is asked without echo. To pass it from a script, add `--secret-stdin` and send it on standard input.
+
+3. **A folder.**
+
+   ```bash
+   sudo firstboot backup targets add usb /mnt/usb/backups
+   ```
+
+4. **Google Drive.** In 0.1.0 this is set up by the installer. First configure the rclone remote on the server with `rclone config`. On a server without a browser, run `rclone authorize drive` on your own computer and paste the token; your own OAuth client and the `drive.file` scope are best. Then give `"backup_target": "rclone:drive:firstboot"` in the answers file and run `firstboot setup --only 16`. `firstboot backup targets add` does not know `rclone:` addresses yet.
+
+</Steps>
+
+Names are lowercase letters, digits and dashes. `firstboot backup targets remove <name>` forgets a target; the repository itself is not touched.
+
+<Aside type="note">
+The timers (below) are installed by the installer's backup step. If your first target was added with the command above and not in the answers file, run `firstboot setup --only 16` once. It installs the schedule and includes all your targets.
+</Aside>
+
+## The key: shown once
+
+The first time a target is made, FirstBoot generates **one encryption key** for all targets and prints it once:
+
+```text
+[WARN] Backup password (shown once: write it down away from this server)   <the key>
+```
+
+It is also kept, root only, in `/var/lib/firstboot/vault/backup.pass`. **Without this key, no backup can be read.** If the server is destroyed and the key was only on it, the backups are useless. Copy the key into a password manager or print it, and keep it somewhere other than this server. The recovery sheet does not hold it unless you set `recovery_include_secrets`.
+
+## Schedule and retention
+
+These are installed by the installer's backup step, as systemd timers:
+
+| What | When | Notes |
+|---|---|---|
+| **Backup** to every target | Every night at 03:30, with a random delay of up to 30 minutes. | Low priority, idle disk priority and a memory cap (384 MB, 512 MB or 1 GB by profile). |
+| **Retention** | Every Sunday at 04:30. | Keeps **7 daily, 4 weekly and 6 monthly** snapshots on each target, and removes the rest. |
+| **Restore test** | The 1st of each month at 05:00. | Restores the latest snapshot into a scratch folder and checks it. |
+
+If a backup, a test or a retention run fails, FirstBoot sends a **critical alert** ("A backup job failed on" followed by the host name) if you have set up [alerts](/FirstBoot/operate/alerts/). Without a channel nobody is told, so set one up.
+
+`firstboot check` fails when no backup ran in the last two days, and when no restore was tested in the last 35 days.
+
+## Commands
+
+```bash
+firstboot backup now                       # back up to every target now
+firstboot backup now --target offsite      # only one
+firstboot backup list                      # the snapshots, per target
+firstboot backup test                      # restore the latest snapshot into a scratch folder and check it
+firstboot backup targets                   # each target, last backup, last test, last error
+firstboot backup restore --include /etc/firstboot --to /root/restore
+```
+
+A backup also runs `restic check` on the repository and records the result. `firstboot backup targets` prints one line per target, for example:
+
+```text
+[ OK ] offsite     sftp · last backup 3 hours ago · last restore test 12 days ago
+```
+
+(an example with made-up values). A target is shown as needing attention when its last backup is older than two days or the last run had an error, and the command exits with code 1.
+
+The panel's **System**, **Backups** tab shows the same targets, with **Back up now** and **Test a restore**. Adding or removing a target is not done from the panel.
+
+<div class="phones">
+  <div class="screenshot"><Image src={backupsPhone} alt="The Backups tab on a phone" widths={[390, 780]} sizes="15rem" /></div>
+</div>
+
+## The restore test
+
+`firstboot backup test` (and the monthly timer) restores the **latest snapshot** of a target into `/var/lib/firstboot/restore-test`, checks that a known file is there and not empty, runs `restic check`, and deletes the scratch folder. It prints:
+
+```text
+[ OK ] Restore test of offsite       restored, the known file is there, the repository is consistent
+```
+
+Run it after you add a target, and any time you changed something important. It proves that the key, the target and the data work together. It does not prove that you know what to do next: read the next section once, today.
+
+## How to restore
+
+### One file or one app's data
+
+This works today. Restore into a **folder**, look, and copy back what you need:
+
+```bash
+firstboot backup list
+sudo firstboot backup restore --include /srv/apps/shop --to /root/restore
+```
+
+- With no snapshot given, it takes the latest. Give a snapshot id from `backup list` to go back in time.
+- `--include <path>` restores only that path (repeat it for several). The paths are the ones in the table above.
+- `--to <folder>` is where the files go. The default is `/var/lib/firstboot/restored/<snapshot>`. Nothing live is changed.
+- `--target <name>` picks a target when you have several. Without it, the first one is used.
+
+The files are under `<folder>/srv/apps/shop/...`. Copy back what you need, then `firstboot app restart shop`.
+
+To put files back **where they were**, add `--in-place`. It asks first, because it overwrites live files and cannot be undone. Prefer the folder: it lets you look before you overwrite.
+
+### A whole server that is gone
+
+This is **manual** in 0.1.0, and has not been tested end to end. The pieces that exist are:
+
+<Steps>
+
+1. Make a new server of the same kind and [install FirstBoot](/FirstBoot/getting-started/install/) on it, the same way as the first time.
+2. Put your **backup key** in `/var/lib/firstboot/vault/backup.pass` (mode 0600), before you add the target. FirstBoot reuses a key that is already there.
+3. Add the same target: `sudo firstboot backup targets add offsite sftp:...`. It finds the existing repository and says so. (For SFTP, install the new server's public key on the storage account.)
+4. Restore into a folder: `sudo firstboot backup restore --to /root/restore`. Without `--include` it restores everything in the snapshot.
+5. Copy back what you need: your apps' folders from `/root/restore/srv/apps`, your own block lists, and whatever else you want. Then start the apps again with `firstboot app restart <name>`.
+
+</Steps>
+
+Two things are not safe to copy blindly. The **VPN keys** (`/etc/wireguard`, `/etc/firstboot/devices`) belong to the old server's identity: your old devices point at the old server's public address, so they only work with the new server if it has the same address. Otherwise add new devices. The **panel's users** (`/var/lib/firstboot-panel`) are better recreated through the first sign-in.
+
+Writing a one-command restore (`firstboot restore`) is on the list. Until it exists, practise the steps above once, on a spare server, before you need them.
+
+## If something goes wrong
+
+| What you see | What to check |
+|---|---|
+| `restic is not installed` | `apt install restic`. The installer's backup step installs it, but it is not there if you never ran that step. |
+| `Cannot reach the repository on <name> yet` | An SFTP target: the public key is not installed on the account. Install it, then run the command again. |
+| `Backup to <name> failed` | Read the reason on the line. A full disk or quota on the target, a wrong key, a network cut. `firstboot backup targets` shows the last error. |
+| `some files could not be read` | The backup finished, but a file was unreadable. It counts as a warning, not a success. |
+| `the repository check failed` | The data on the target may be damaged. Make a second target now and run `firstboot backup now`. |
+| The restore test says the known file is missing | The snapshot is empty or damaged. Run `firstboot backup now`, then `firstboot backup test` again. |
+| You lost the key | The backups cannot be read. Start new backups with a new key on a new target, and keep the key this time. |
+
+Next: [Updates](/FirstBoot/operate/updates/).

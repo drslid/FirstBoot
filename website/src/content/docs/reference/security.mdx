@@ -1,0 +1,157 @@
+---
+title: "Security model"
+description: "What FirstBoot protects and how: the threat model, what is public, the firewall, SSH and the dead-man's switch, CrowdSec, secrets, panel and MCP authentication, the root helper, supply chain, and what it does not protect."
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+FirstBoot has not had an independent audit. This page says what the design is meant to guarantee, which code enforces it, and where it stops. For the layout of the processes, read [Architecture](/FirstBoot/reference/architecture/).
+
+## Threat model
+
+FirstBoot assumes a small server on the public internet, run by one person or a small team.
+
+| Who | What they try | What stops them |
+|---|---|---|
+| Scanners and bots | Guess SSH passwords, probe web paths, reach admin pages | Key-only SSH, a default-drop firewall, CrowdSec, no public admin page |
+| A stolen or guessed panel password | Sign in to the panel | The panel is on the VPN only; a TOTP code is mandatory; lockout after 5 failures |
+| A malicious or confused AI assistant | Run a dangerous command, read a secret | Scopes, roles, approvals, a closed argument schema, redaction, an audit log |
+| Text inside logs or app names | Talk an assistant into acting (prompt injection) | Outside text is marked untrusted; no tool reads files or runs free-form commands |
+| A compromised container | Reach the host | No privileged containers, no engine socket, no host mounts, `no-new-privileges`, limits |
+| A tampered download | Run altered code | Pinned versions and checksums, vendor signing keys, a release checksum file |
+| Your own mistake | Lock yourself out | A dead-man's switch, a second-login check, `firstboot undo`, `lockdown` with a timer |
+
+It does not try to defend against someone who already has root on the server, against a provider that controls the hypervisor, or against bugs in the apps you deploy. See [What FirstBoot does not protect](#what-firstboot-does-not-protect).
+
+## What is public and what is not
+
+| Public, on purpose | Private |
+|---|---|
+| SSH (22/tcp, key-only) until you move it behind the VPN | The panel (VPN address only) |
+| HTTP and HTTPS (80, 443) for your apps and certificate checks | Blocky DNS (VPN address and loopback) |
+| WireGuard (51820/udp) | CrowdSec's API, Blocky's API, app ports (loopback) |
+| The MCP endpoint `mcp.<domain>` on 443, off until you enable it | The helper, panel and MCP sockets (Unix sockets) |
+| A non-web port you confirmed for an app | VPN-only apps (VPN address) |
+
+FirstBoot has no public REST API. Its interfaces are the command line and the MCP server. The complete table is on [Ports and network](/FirstBoot/reference/ports/), and `firstboot ports` shows the live state.
+
+## Firewall
+
+Step 05 loads one nftables table, `inet firstboot`, for IPv4 and IPv6. The input chain drops by default and accepts:
+
+- loopback, and established or related connections;
+- traffic from the VPN subnet, only on `wg0`;
+- the ICMP and ICMPv6 types the network needs (IPv4 ICMP is rate limited to 20 per second) and DHCP;
+- the TCP ports in `allow_tcp` (SSH, then 80 and 443) and the UDP ports in `allow_udp` (WireGuard, and 443 for HTTP/3 if you asked for it).
+
+The ruleset is checked with `nft -c`, loaded in one transaction, kept across reboots by `firstboot-nftables.service`, and put back by the dead-man's switch unless a second login works. Other steps add ports through files in `/etc/firstboot/nft.d/`.
+
+Published container ports skip the input chain, because Docker's NAT sends them to `FORWARD`. FirstBoot adds a guard to the `DOCKER-USER` chain that drops new connections to published ports unless you confirmed the port with `firstboot app port`. It never touches the containers' own traffic. Kiri publishes ports from its own process, so those go through the input chain.
+
+`firstboot lockdown` adds a second table in front of everything, with priority -150. It keeps loopback, established connections (yours stays open), the VPN interface and the WireGuard port, and drops the rest, published container ports included. It also switches the MCP endpoint off and pauses deploys and updates. A timer lifts it after 10 minutes unless you confirm with `--keep`. It refuses if there is no VPN to come back through, unless you pass `--allow-no-vpn`.
+
+## SSH hardening and the dead-man's switch
+
+Step 04 writes `/etc/ssh/sshd_config.d/00-firstboot.conf`. The name sorts first because `sshd` keeps the first value it reads.
+
+| Setting | Value |
+|---|---|
+| `PermitRootLogin`, `PasswordAuthentication`, `KbdInteractiveAuthentication`, `PermitEmptyPasswords` | `no` |
+| `AuthenticationMethods` | `publickey` |
+| `AllowUsers` | the admin user, plus any you list |
+| `MaxAuthTries`, `LoginGraceTime` | 3, 30 seconds |
+| `X11Forwarding` | `no` |
+| `KexAlgorithms` | a hybrid post-quantum exchange first, when the installed OpenSSH offers one |
+| `MACs` | the SHA-1 MACs removed |
+
+The step refuses to go on if the admin user has no key. After the change it checks `sshd -t` and the effective values from `sshd -T`, reloads `sshd`, and starts the dead-man's switch: a revert script that a systemd timer runs after five minutes. Only a second, new login of the admin user cancels it. The same mechanism protects the firewall step.
+
+Step 19 (optional) closes public SSH. It refuses unless the VPN works, a real device made a handshake in the last 3 minutes and SSH answers on the VPN address. It arms a 5-minute timer, and you confirm from a new session that came through the VPN with `firstboot ssh vpn-only --confirm`. `firstboot ssh vpn-only --off` reopens it. `firstboot ssh remove-key` never removes the last key that can log in.
+
+Step 06 also sets kernel values: reverse-path filtering, SYN cookies, no ICMP redirects or source routing, restricted kernel pointers and logs, protected links, and a reboot 10 seconds after a panic, an oops or a soft lockup. Step 02 turns on unattended upgrades for security pockets only, with no automatic reboot.
+
+## CrowdSec and exceptions
+
+CrowdSec and its nftables bouncer run on every profile, 1 GB servers included. The engine is installed from the vendor's apt repository. Its signing key is checked against a pinned fingerprint, and apt verifies the signed index. The bouncer hooks in before FirstBoot's table (priority `filter - 10`), so a ban applies first. CrowdSec reads the SSH journal, `sudo` and nginx's logs.
+
+If the memory does not fit, the step stops and asks for a bigger VPS. It never swaps CrowdSec for another engine. The measurements are on [Profiles and memory](/FirstBoot/reference/profiles-and-memory/).
+
+Exceptions are a ban exemption, never an access rule:
+
+- The model is `/etc/firstboot/exceptions.json`. It holds the VPN subnet, loopback, the host's own addresses, the provider's metadata address and the address you connect from.
+- Exceptions are applied to CrowdSec's allowlist `firstboot` (`cscli allowlists`). An early `accept` in another nftables table cannot protect an address from the bouncer, because the bouncer's chain drops later (ADR 0001).
+- The firewall accepts early only the VPN subnet, and only from `wg0`.
+- `firstboot trust add` never accepts a network wider than a /16 (IPv4) or /48 (IPv6) and keeps at most 64 entries. `firstboot ban add` refuses to ban a trusted address, the server's own addresses or the address you are connected from.
+- FirstBoot never runs `cscli decisions delete --all`.
+
+The community list arrives some time after the install. The first pull is not immediate: in the measurements it came after about 28 minutes, and the engine's log announces a pull about every two hours.
+
+## Secrets and redaction
+
+| Secret | Where it lives | Rule |
+|---|---|---|
+| App variables and generated passwords | `/srv/apps/<app>/.env`, mode `0600` | Never printed; `app env` lists names only |
+| Backup password, SFTP key, S3 keys | `/var/lib/firstboot/vault/` (`0700`) | Shown once when created |
+| VPN device files | `/etc/firstboot/devices/` (`0700`), files `0600` | The QR code is shown once; JSON output includes it only with `--reveal` |
+| ntfy topic, SMTP password | `/etc/firstboot/alerts.json`, `0600` | A topic works like a password |
+| Panel setup token | a root-only file, printed once | Deleted when the first owner exists |
+| Static MCP tokens (`fbmcp_...`) | only a SHA-256 is stored | Shown once, never returned by a tool |
+| Certificates' private keys | `/etc/firstboot/certs/<name>/privkey.pem`, `0600` | Written by rename |
+
+Redaction runs in three places: `firstboot doctor --bundle` (keys, tokens, passwords, e-mail addresses, credentials in URLs; public IPv4 addresses are cut to /24), the root helper's audit log (secret-looking words and flag values are cut from the command line) and the MCP server (every tool result, text and structured data, so that a command that forgets to hide a value still cannot leak it). The state file, the logs and the recovery sheet hold no secret. The recovery sheet carries one only if you set `recovery_include_secrets`.
+
+## Panel authentication
+
+| Control | Behaviour |
+|---|---|
+| Reachability | VPN address only; a source outside the VPN gets 403 from nginx. The panel refuses to listen on a public address. |
+| Password | argon2id with the library defaults (19 MiB, 2 passes), hashed one at a time |
+| Second factor | TOTP (RFC 6238) is mandatory. A code works once, and one step of clock drift is allowed. Eight recovery codes are stored as hashes. |
+| Lockout | 5 wrong attempts lock the account for 15 minutes, even for the right code. Unknown names lock too and cost a hash, so the answer does not reveal which names exist. |
+| Session | cookie `HttpOnly`, `SameSite=Strict`, `Secure` behind TLS; 8 hours idle, 7 days at most; only a SHA-256 of the token is stored |
+| CSRF | every change must carry an `Origin` (or `Sec-Fetch-Site: same-origin`) that matches the host, or it is refused and logged |
+| Content security | a policy without inline scripts or styles, `frame-ancestors 'none'`, no third-party requests |
+| Roles | owner (everything); deployer (deploys, updates, rolls back and reads logs of the apps it was granted); viewer (reads). Users and the audit log are owner-only. The last owner cannot be removed. |
+| Audit | `audit.log`, mode `0600`: sign-ins, changes and refusals |
+
+Every argument is checked against a strict schema before it reaches a backend. Nothing from the browser becomes a shell string.
+
+## MCP safety
+
+The MCP endpoint is the one public administrative door. It exists only if you gave FirstBoot a domain, and it starts switched off: `firstboot mcp enable` turns it on. A local endpoint on the panel's VPN listener, for static tokens made with `firstboot mcp grant`, is not public.
+
+- **Network.** The vhost has its own server block, TLS 1.3 only, a rate limit of 30 requests a minute per address and a 64 KiB body limit. `/mcp` can be limited to the vendors' published address ranges, refreshed daily. The authorize page is not limited by address, because a person's browser comes from anywhere.
+- **OAuth 2.1.** Access tokens are short-lived (10 minutes) JWTs signed with Ed25519 and bound to the exact endpoint URL. Authorization codes use PKCE (S256). Refresh tokens rotate and reuse is detected. Redirect URIs are limited to ChatGPT, Claude and, if you allow it, loopback addresses. Client metadata documents are fetched with an SSRF guard (HTTPS, port 443, listed hosts, public addresses only, no redirects).
+- **Sign-in.** The owner signs in on the consent page with the panel password and a TOTP code, and picks the scopes. A role caps the scopes.
+- **Scopes and roles.** Every tool needs a scope (`read`, `operate`, `deploy`, `network`, `security`, `admin`). Tools a client may not use are not listed.
+- **Approvals.** Tools that change access, the firewall, exceptions or components, and a deploy to a public name, stop with `approval_required`. The owner approves one exact call with a second factor. An approval works once, expires after 15 minutes and is tied to the tool, the arguments and the grant.
+- **Safe commands.** Each tool maps to one fixed command with validated arguments. No tool runs a shell, reads a file, passes `--reveal` or sends a secret.
+- **Panic button.** `firstboot mcp disable` (and `lockdown`) answer 503 to everything at once, OAuth included. On a public endpoint the server also switches itself off when it denies 60 requests in a minute.
+- **Audit.** `/var/lib/firstboot-mcp/audit.jsonl` records every call, with redacted arguments, rotated at 10 MB.
+
+The tool list, scopes and limits are on [MCP tools and safety](/FirstBoot/reference/mcp/).
+
+## The helper
+
+The helper is where privilege lives, so it is the part to read first when you audit FirstBoot. It accepts two identities only, checks every word of every request against a table in code, runs no shell and logs every request. The details are on [Architecture](/FirstBoot/reference/architecture/#the-root-helper). Its code has `#![forbid(unsafe_code)]`.
+
+## Supply chain
+
+- Third-party downloads (Blocky, Kiri, the Docker CLI and Compose plugin) are pinned by version and SHA-256 in `crates/firstboot-steps/src/apps/components.rs`. A version enters the table only after the tests ran with it.
+- CrowdSec and Docker Engine come from the vendors' apt repositories. The CrowdSec key is checked against a pinned fingerprint, and the Docker key against a pinned hash.
+- Images deployed by `firstboot app deploy` are pinned by digest.
+- Release archives are built in GitHub Actions for `x86_64` and `aarch64` (musl), with a `SHA256SUMS` file and a build provenance attestation. `install.sh` checks the archive against `SHA256SUMS` before it installs anything. That catches a damaged download. The checksum file comes from the same release, so it does not protect you from a compromised release: to check the attestation yourself, use `gh attestation verify firstboot-x86_64-unknown-linux-musl.tar.gz --repo drslid/FirstBoot`.
+- `firstboot app follow --require-attestation <owner/repo>` deploys only images with a valid attestation from that repository.
+
+## What FirstBoot does not protect
+
+- **Your apps.** A bug in an app you deploy is still a bug. FirstBoot limits what a container can reach, not what it does with the web.
+- **The provider's cloud firewall.** FirstBoot does not replace it. Keep it in front of the server.
+- **Someone with root.** The helper's allowlist protects the panel and the MCP server from each other and from the internet. It does not protect against a root login.
+- **The MCP process.** It holds the signing key and reads the panel's users file. If it were taken over, an attacker could mint tokens and approve actions. The process is small and unprivileged, but the split between a public process and a signing core is not built.
+- **Other defences you may expect.** There is no WAF, no AppSec, no Cloudflare layer, no intrusion detection beyond CrowdSec's scenarios and no multi-server fleet.
+- **Real-world exposure of untested paths.** See [Status and scope](/FirstBoot/project/status/).
+
+## Reporting a vulnerability
+
+Do not open a public issue. Use GitHub's private vulnerability reporting (the Security tab of the repository, then Report a vulnerability). Include the version, the component, what an attacker needs and gains, steps to reproduce, and the output of `firstboot doctor --bundle` with anything private removed. Never include SSH or WireGuard private keys, panel passwords, TOTP secrets, MCP tokens, backup keys, cloud tokens or ntfy topics. There is no paid bounty yet. The policy is in [SECURITY.md](https://github.com/drslid/FirstBoot/blob/main/SECURITY.md).

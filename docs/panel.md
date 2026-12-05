@@ -104,7 +104,7 @@ public endpoint. Their backend commands are in the plan (sections 4.4, 6.4, 7).
 
 ## Security
 
-* Password with argon2id (9 MiB, 4 passes, hashed one at a time on one thread), mandatory TOTP (RFC 6238, a code
+* Password with argon2id (19 MiB, 2 passes, hashed one at a time on one thread), mandatory TOTP (RFC 6238, a code
   works once, one step of clock drift allowed), recovery codes stored as hashes.
 * Five wrong attempts lock the account for 15 minutes, even for the right code. Unknown names lock too and pay
   for a hash, so the answer does not reveal which names exist.

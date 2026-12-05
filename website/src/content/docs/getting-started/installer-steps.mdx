@@ -1,0 +1,275 @@
+---
+title: "The installer, step by step"
+description: "The 21 steps of the installer, 00 to 20: what each one does, what it needs from you, how risky it is, how it is undone, how to run only that step, and what proves it worked."
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import { Image } from 'astro:assets';
+import journey from '../../../assets/journey.png';
+
+`firstboot setup` runs 21 steps in order. This page describes each one so that nothing the installer does is a surprise. For the command and the answers file, see [Install on a VPS](/FirstBoot/getting-started/install/).
+
+Green: you answer. Amber: it waits for you (a second login, a QR code scan, DNS records, the first sign-in). Blue and dashed: optional. Grey: automatic.
+
+<div class="screenshot"><Image src={journey} alt="Diagram of the installer's steps: preflight, secure the base, private access, apps and names, panel and extras" widths={[480, 720, 974]} sizes="(min-width: 50rem) 50rem, 100vw" /></div>
+
+## How every step works
+
+Each step has the same four parts:
+
+1. **Check.** Is it already done? If yes, the step prints `[ OK ]` with the evidence and does nothing. This is why a second run changes nothing.
+2. **Apply.** Make the change. It is written so that it can run again after a kill in the middle.
+3. **Verify.** Prove the result by asking the system, not by trusting the step. A step that cannot prove its result fails.
+4. **Roll back.** If apply or verify fails (exit code 1), the step puts back what it changed.
+
+A step can also stop without failing: **waiting** (exit code 3: you must do something) or **refused** (exit code 4: a safety rule said no, and nothing was changed).
+
+**Risk** tells you how careful FirstBoot is:
+
+- **Safe**: reads the machine or adds something easy to remove.
+- **Careful**: installs software or changes a configuration. It has a rollback.
+- **Dangerous**: could lock you out. The change is armed with a dead-man's switch: FirstBoot saves the files, arms a 5-minute timer that puts them back, applies the change, and cancels the timer only when a **new** SSH login of the admin user succeeds. If you do not log in, the change is undone and the step waits (exit code 3).
+
+**To undo a step yourself.** After a successful run there is no per-step undo command. What exists:
+
+- `firstboot undo` puts back the file FirstBoot changed last, from the copy it saved before the first change (or removes the file when FirstBoot created it). Run it again to go further back. `firstboot undo --list` shows what it would do. It restores files; it does not uninstall packages.
+- The dead-man's switch for steps 04, 05 and 19.
+- The recovery sheet (`/root/firstboot-recovery.md`) says how to do the same from your provider's console.
+
+**To run only one step**: `firstboot setup --only NN`, for example `firstboot setup --only 04`. A step that is already done reports `[ OK ]` and does nothing. To make it act again, change what it reads (an answer, or the file it manages) first. `--until NN` stops after a step.
+
+## The 21 steps
+
+| Step | Name | Risk | Stops for you | Asks (answer keys) |
+|---|---|---|---|---|
+| 00 | Preflight | safe | no, but it can refuse | `profile` |
+| 01 | Session safety | safe | if the SSH session is not protected | `unguarded_session` |
+| 02 | System baseline | safe | no | `hostname`, `timezone`, `no_slim` |
+| 03 | Admin user | careful | refuses without an SSH key | `admin_user`, `ssh_keys`, `github_user` |
+| 04 | SSH hardening | **dangerous** | a second login | `ssh_allow_users`, `ssh_confirm` |
+| 05 | Firewall | **dangerous** | a second login | `firewall_web`, `firewall_http3`, `wireguard_port` |
+| 06 | Kernel hardening | careful | no | none |
+| 07 | Exceptions | careful | no | `trusted_addrs`, `vpn_subnet`, `user_addr_expiry` |
+| 08 | Defence | careful | no, but it can refuse | none |
+| 09 | WireGuard | careful | a device must connect | `vpn_port`, `vpn_endpoint`, `device_name`, `vpn_wait_seconds` |
+| 10 | Private DNS | safe | no | `blocky_lists`, `dns_upstreams` |
+| 11 | Runtime | careful | no | `runtime`, `docker_classic_storage` |
+| 12 | Reverse proxy | careful | no | `http3` |
+| 13 | Domain | careful | a domain choice, DNS records | `domain`, `domain_mode`, `desec_token`, `public_ip` |
+| 14 | Panel and MCP | careful | the first sign-in | `owner_wait_seconds`, `mcp_remote`, `mcp_public` |
+| 15 | Skipped items | safe | never | none |
+| 16 | Backups | careful | only when a target needs you | `backup_target`, `backup_s3_key_id` |
+| 17 | Alerts | safe | no | `ntfy`, `alert_email`, `alert_quiet`, `heartbeat_url` |
+| 18 | Audit | safe | never | none |
+| 19 | SSH through the VPN only | **dangerous** | a login through the VPN | `ssh_vpn_only` |
+| 20 | Summary | safe | never | `recovery_include_secrets` |
+
+Every key is explained in [the answers file](/FirstBoot/getting-started/install/#the-answers-file).
+
+## Phase 1: preflight and safety
+
+### 00 Preflight
+
+Reads the machine and refuses what FirstBoot cannot make safe. The only thing it writes is `/var/lib/firstboot/facts.json` (the memory, the profile, your SSH address and the server's public addresses).
+
+- **Refuses:** no systemd, an unsupported OS or processor, not root, a container-based VPS (OpenVZ, LXC) or bare metal, less than about 900 MB of memory, less than 10 GB of free disk, no IPv4 route, no HTTPS access to github.com.
+- **Warns:** less than 20 GB of disk, a clock that is not synchronised yet, `ufw`, `firewalld`, Docker or Podman running, ports 80 or 443 already in use, a `lite` profile.
+- **Undo:** nothing to undo.
+- **Proves:** the facts file was written.
+- **Sandbox:** a Docker or Podman container is accepted only when `FIRSTBOOT_SANDBOX=1`. The clock check and the provider detection are skipped.
+
+### 01 Session safety
+
+Makes the install safe to interrupt. It takes a lock so that two installers cannot run at once, and creates private places for the state (`/var/lib/firstboot`, mode 0700) and the log (`/var/log/firstboot`, which never holds a secret).
+
+- **Waits (exit 3)** when you run from a bare SSH terminal: if the connection drops, the installation would stop in the middle. Run it inside `tmux`, or set `unguarded_session` to `true`.
+- **Refuses** when another FirstBoot is running.
+- **Undo:** nothing to undo.
+
+## Phase 2: secure the base
+
+### 02 System baseline
+
+- Sets the host name and time zone if you asked.
+- Installs `ca-certificates`, `curl`, `gnupg`, `iproute2`, `nftables`, `sudo`, `tmux` and `unattended-upgrades`.
+- Caps the journal (50, 100 or 200 MB by profile).
+- Installs **security updates only** by themselves, with no automatic reboot.
+- Sets up compressed swap in RAM (zram), a low-memory killer (earlyoom) and time sync (chrony) when none is running.
+- **Slims the system** unless you pass `--no-slim`: it removes `snapd`, `multipath-tools`, `modemmanager`, `packagekit`, `udisks2`, `fwupd`, `apport`, `landscape-client` and `lxd` when nothing else needs them (a package something depends on has its services masked instead; `snapd` and `lxd` stay when snaps are in use), stops `rsyslog` and turns off the message of the day news. What it did is recorded in `/var/lib/firstboot/slim.json`.
+- **Undo:** if the step fails it restores its files and reinstalls what it removed. After a success, put a package back with `apt install <name>`, and unmask a unit with `systemctl unmask <name>`.
+- **Proves:** apt would install only security updates.
+- **Sandbox:** zram, swappiness, earlyoom and time sync are skipped: they are host-wide settings.
+
+<Aside type="note">
+The installer prints `reversible with firstboot rollback 02` while it slims the system, but `firstboot rollback` is not a command in 0.1.0. Use `apt install` as above.
+</Aside>
+
+### 03 Admin user
+
+Chooses the account that will administer the server and puts your SSH key on it.
+
+- Keeps the provider's user (`ubuntu`, `debian`, ...) when it has `sudo` and a key. Otherwise it creates a user, `admin` by default, with passwordless `sudo` because it has no password.
+- Adds the keys you gave (`ssh_keys`, or the keys of a GitHub user) to `authorized_keys`, mode 0600. Other keys already there are left alone.
+- **Refuses** when the admin user would have no usable key: closing password login without one would lock everybody out. It also refuses keys with options (`command=`, `from=`) and system accounts.
+- **Undo:** restores `authorized_keys` and the sudoers file. A user it created is not deleted.
+- **Proves:** a key exists and `ssh-keygen` can read it, `sudo` works, the sudoers file passes `visudo`.
+
+### 04 SSH hardening (dangerous)
+
+Writes `/etc/ssh/sshd_config.d/00-firstboot.conf` (its name sorts first, and OpenSSH keeps the first value it reads): no root login, no password login, `publickey` only, `AllowUsers` the admin user (plus `ssh_allow_users`), 3 tries, a 30-second login grace time, no X11 forwarding, SHA-1 MACs removed, and a post-quantum key exchange first when your OpenSSH offers one.
+
+- Checks it with `sshd -t` and the **effective** values from `sshd -T`, not just the file.
+- Reloads SSH under the dead-man's switch and tells you: *keep this session open, open a NEW terminal and log in*. It sees the login in the journal and carries on. After 240 seconds without one, it puts the old settings back and waits (exit 3).
+- **Undo:** the dead-man's switch, or the automatic rollback. `firstboot undo` also works.
+- **Re-run:** `firstboot setup --only 04`.
+- **Sandbox:** it runs for real in the container. With `ssh_confirm` set to `unattended` the second login is assumed.
+
+### 05 Firewall (dangerous)
+
+Loads FirstBoot's own nftables table, `inet firstboot`, for IPv4 and IPv6: **drop by default**, then accept loopback, established connections, rate-limited ICMP and IPv6 neighbour discovery, address assignment (DHCP), your SSH port(s), and the VPN subnet from the `wg0` interface only. Other steps open their ports later (80 and 443 in step 12, UDP 51820 in step 09) through files in `/etc/firstboot/nft.d/`.
+
+- Checks the rules with `nft -c`, loads them in one transaction, and makes them come back at boot (`firstboot-nftables.service`).
+- Uses the same dead-man's switch and the same second login as step 04.
+- **Undo:** the dead-man's switch, or the rollback, which deletes the table.
+- **Proves:** the table is loaded with a drop policy and your SSH port open, and the unit is enabled for the next boot.
+
+### 06 Kernel hardening
+
+Writes `/etc/sysctl.d/99-firstboot-hardening.conf` with 32 settings: reverse-path filtering, SYN cookies, no ICMP redirects or source routing, restricted kernel pointers and logs, protected links, a safer `ptrace` and BPF. It also makes a **frozen machine reboot by itself**: `kernel.panic = 10`, panic on oops, and panic on a soft lockup or a hung task (after 300 seconds).
+
+- **Undo:** restores the file. Running values return at the next boot or with `sysctl --system`.
+- **Proves:** the kernel holds each value.
+- **Sandbox:** nothing is written. A container shares the host's kernel, so the settings are reported only.
+
+### 07 Exceptions
+
+Builds the list of addresses that must never be banned, **before** any defence exists, in `/etc/firstboot/exceptions.json`: loopback, the provider's metadata address (`169.254.169.254`), every address of this server, the VPN subnet (`10.44.0.0/24` by default), the address you connected from (a ban exemption for 30 days, not an access rule) and the `trusted_addrs` you gave. At most 64 entries.
+
+It is rendered for the firewall and for CrowdSec. Manage it later with [`firstboot trust`](/FirstBoot/operate/incidents/#ban-and-trust-an-address).
+
+- **Undo:** restores both files and reloads the firewall.
+
+### 08 Defence
+
+Installs **CrowdSec and its nftables firewall bouncer** on every profile, from CrowdSec's own apt repository (the signing key must match a pinned fingerprint, or nothing is installed). It is tuned to the profile: the engine gets a memory limit of 256, 384 or 512 MB. It reads the SSH, nginx and Linux logs (`http-cve` is added on `standard` and `full`). The exceptions of step 07 become CrowdSec's allowlist.
+
+- **Refuses** when the free memory is below the profile's need (300, 450 or 700 MB), and when it cannot make sure the server's own addresses are covered by the exceptions.
+- **Undo:** stops the bouncer, deletes the allowlist and, if FirstBoot installed CrowdSec, removes the packages.
+- **Proves:** both services stay up, the configuration passes `crowdsec -t`, the central API answers, the collections are installed, and a test ban of `192.0.2.1` reaches the firewall and is lifted. CrowdSec's first community list arrives within about two hours.
+
+## Phase 3: private access
+
+### 09 WireGuard
+
+Installs `wireguard-tools`, brings up `wg0` on `10.44.0.1/24`, and makes the **first device**, `phone`, at `10.44.0.2`. It prints a **QR code in the terminal, once**, and saves the configuration as `/etc/firstboot/devices/phone.conf` and `phone.png` (mode 0600, readable by root only). It opens UDP 51820 in the firewall.
+
+- **Waits (exit 3)** until the device has made a handshake: *open the WireGuard app, scan the QR code and switch the tunnel on, then run `firstboot setup` again*. Your provider's firewall must allow the UDP port too.
+- **Undo:** restores the files and stops `wg0` if nothing else uses it.
+- **Re-run:** `firstboot setup --only 09`. The QR code is not shown again after the first time; use `firstboot vpn qr phone` for a new view.
+- **Proves:** `wg0` runs with the recorded server key and holds its address, and the first device made a handshake.
+- **Sandbox:** if the host's kernel cannot create a WireGuard interface, the configuration is rendered and nothing else is claimed.
+
+### 10 Private DNS
+
+Installs **Blocky**, pinned to one version and checked by SHA-256, and makes it the DNS of the VPN.
+
+- It listens on `10.44.0.1:53` and `127.0.0.1:53` only. Upstreams: Quad9 and Cloudflare over TLS.
+- Block lists by profile: OISD small on `lite`, OISD big on `standard`, OISD big plus HaGeZi Pro on `full`. Change them with `blocky_lists`.
+- A query log with one file per device in `/var/log/blocky`, kept 14 days, and the names of the devices that existed at that moment.
+- **Refuses** when something else holds port 53 on those addresses.
+- **Undo:** stops Blocky and restores its files.
+- **Re-run:** `firstboot setup --only 10` writes the names of devices you added later into the config.
+- **Proves:** a name that is always blocked is blocked, a listed name and its subdomain answer `0.0.0.0` from the VPN address, and `example.com` resolves.
+
+## Phase 4: apps and names
+
+### 11 Runtime
+
+Installs the **container engine**: Kiri (`kiri-lite`, pinned and checked by SHA-256), the Docker command-line client and the Compose plugin. It moves Kiri's own local web routers to ports 18080 and 18443 so that nginx can own 80 and 443. It adds a guard (`firstboot-docker-user.service`) so that a container's published port cannot be reached from the internet unless you confirm it with `firstboot app port`.
+
+- **Proves** with a real run: a container and a Compose stack start, limits, a read-only root, `no-new-privileges`, a restart policy and log caps work. If Kiri fails the check, FirstBoot says so, removes it and installs **Docker Engine** from Docker's apt repository, which must pass the same check. You can ask for it with `runtime: docker-ce`.
+- **Refuses** when a Docker or Podman that FirstBoot did not install is already there.
+- **Undo:** stops and removes what it installed, and restores `daemon.json`. The result is saved in `/etc/firstboot/runtime.json`.
+- **Sandbox:** the engine's storage needs a real file system. The sandbox mounts volumes for it.
+
+### 12 Reverse proxy
+
+Installs **nginx** from the distribution and writes its configuration under `/etc/nginx/conf.d/firstboot*.conf`: TLS 1.2 and 1.3 only, security headers, and a webroot for certificate checks on port 80. A request for an unknown name gets the connection closed on port 80 and no TLS handshake on 443. An admin listener on the VPN address (`10.44.0.1:80`) answers VPN sources and sends `403` to anyone else. It opens TCP 80 and 443.
+
+- **Refuses** when port 80 or 443 is in use by something other than nginx, or when you ask for `http3` and nginx is older than 1.25 or lacks the QUIC module.
+- **Undo:** puts back the distribution's `nginx.conf`, and stops nginx if even that does not load.
+- **Proves:** `nginx -t`, unknown names are closed, TLS 1.1 is refused.
+
+### 13 Domain
+
+Gives the server one HTTPS name. Three ways, chosen by `domain` and `domain_mode`:
+
+- **Your own domain** (`own`): FirstBoot prints the two `A` records to create (the name and `*.name`), then checks them through public resolvers. No token, no delegation.
+- **A free deSEC name** (`desec`): with your `desec_token` it creates the records itself. The token is used once and not stored.
+- **A test name on sslip.io** (`sslip`): `203-0-113-10.sslip.io` points to `203.0.113.10` with no sign-up. Not for production.
+- **No domain** (`skip`): add one later with `firstboot domain add`.
+
+Once the records are right, it asks Let's Encrypt for a **staging** certificate, then the real one, through port 80. It counts its attempts before it calls (4 per name per hour, 20 per day) so that you never hit the authority's limit by accident. A timer renews certificates twice a day.
+
+- **Waits (exit 3)** with no domain choice, or with records that are not right yet. The message names the wrong record.
+- **Undo:** a failed run removes what it wrote. A name finished by an earlier run is kept.
+- **Re-run:** `firstboot setup --only 13` after you create the records.
+- **Proves:** the certificate names the domain, and `https://<name>/` answers from this server.
+
+See [Domains and certificates](/FirstBoot/operate/domains-and-certificates/).
+
+## Phase 5: panel and extras
+
+### 14 Panel and MCP
+
+Installs the three programs that stay on the server and that were shipped next to `firstboot` in the release: the **root helper**, the **panel** and the **MCP server**. The panel and the MCP server run as their own users, each on a Unix socket, with no TCP listener. nginx serves the panel on the VPN address only (`http://10.44.0.1/`, which WireGuard already encrypts); with a verified domain there is also an HTTPS vhost for `panel.<domain>`, and a public vhost for `mcp.<domain>` that starts **switched off**.
+
+It creates a **setup token**, prints it once and keeps a root-only copy in `/var/lib/firstboot/panel-setup-token`.
+
+- **Waits (exit 3)** until the first owner has signed in. See [First sign-in](/FirstBoot/getting-started/first-sign-in/). Run `firstboot setup` again afterwards. If you lose the owner, running it again prints a new token.
+- **Undo:** before the first owner exists, a failed run removes the vhosts and units. Afterwards, a failed re-run puts the proxy files back and leaves the panel running.
+- **Proves:** the three services run, the panel's user gets an answer from the helper, the panel answers on the VPN address, and neither server has a TCP listener of its own.
+
+### 15 Skipped items
+
+Writes one list of the choices you skipped (no domain, no backup target, no alert channel, no heartbeat, public SSH still open, the MCP endpoint off) to `/var/lib/firstboot/skipped.json`, each with the command that finishes it. It never blocks.
+
+### 16 Backups
+
+If you gave `backup_target`: installs `restic`, makes the encryption key, creates the repository on each target, runs a first backup and a restore test, and installs the timers. The key is **shown once** and kept in `/var/lib/firstboot/vault/backup.pass`. Without a target the step is skipped with a note.
+
+- **Waits (exit 3)** when an SFTP target does not accept the backup key yet (it prints the key to install), when an S3 or R2 target has no access key, or when an `rclone` remote is not configured.
+- **Undo:** removes the schedule. The repositories and the key stay: a key that was shown must not be lost.
+- **Proves:** `restic check` passes on every target.
+
+See [Backups and restore](/FirstBoot/operate/backups/).
+
+### 17 Alerts
+
+If you gave a channel: writes `/etc/firstboot/alerts.json` (mode 0600: an ntfy topic works like a password), makes a random ntfy topic and shows it once, sets up `msmtp` for e-mail, quiet hours, a timer that sends held alerts, a weekly summary, and the outside heartbeat. Without any channel it is skipped with a note.
+
+- **Undo:** stops the timers and restores the files.
+
+See [Alerts](/FirstBoot/operate/alerts/).
+
+### 18 Audit
+
+Runs the read-only `firstboot check` and keeps the **first score** as the baseline in `/var/lib/firstboot/audit-baseline.json`. A low score never fails the install.
+
+### 19 SSH through the VPN only (dangerous, optional)
+
+Does nothing unless `ssh_vpn_only` is `true`. It checks that a device made a handshake in the last 3 minutes and that SSH answers on the VPN address, calls `firstboot ssh vpn-only` (which closes public SSH and arms a 5-minute dead-man's timer) and **waits until you confirm** from a new SSH session that came **through the VPN**: `firstboot ssh vpn-only --confirm`. `ssh_confirm: unattended` does not apply here: nobody can confirm a connection that was never made.
+
+- **Undo:** an unconfirmed rule lifts itself. A confirmed one is your decision: `firstboot ssh vpn-only --off` opens public SSH again. Do this from your provider's console if the VPN is gone.
+
+See [Incidents and lockdown](/FirstBoot/operate/incidents/#close-public-ssh).
+
+### 20 Summary
+
+Prints the receipt and writes `/root/firstboot-recovery.md` (mode 0600). The sheet has no date and holds no secret unless you set `recovery_include_secrets`. This step has no "already done" shortcut: the receipt is shown on every run.
+
+- **Proves:** the sheet exists, has mode 0600 and does not contain a secret you did not ask for.
+
+## After the last step
+
+`firstboot status` shows the steps, every service and what needs you. Then [sign in to the panel](/FirstBoot/getting-started/first-sign-in/) and [deploy your first app](/FirstBoot/guides/first-app/).

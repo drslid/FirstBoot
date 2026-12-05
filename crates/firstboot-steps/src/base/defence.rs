@@ -58,7 +58,7 @@ pub struct Tuning {
 pub fn tuning(p: Profile) -> Tuning {
     match p {
         Profile::Lite => Tuning {
-            engine_gomemlimit_mib: 80,
+            engine_gomemlimit_mib: 64,
             engine_memory_high_mb: 192,
             engine_memory_max_mb: 256,
             bouncer_gomemlimit_mib: 32,
@@ -119,13 +119,13 @@ prometheus:\n  enabled: false\n",
 
 pub fn engine_dropin(t: &Tuning) -> String {
     format!(
-        "# Managed by FirstBoot (step 08).\n[Service]\nEnvironment=GOMEMLIMIT={}MiB\nMemoryHigh={}M\nMemoryMax={}M\n",
+        "# Managed by FirstBoot (step 08).\n[Service]\nEnvironment=GOMEMLIMIT={}MiB\nEnvironment=MALLOC_ARENA_MAX=1\nMemoryHigh={}M\nMemoryMax={}M\n",
         t.engine_gomemlimit_mib, t.engine_memory_high_mb, t.engine_memory_max_mb
     )
 }
 
 pub fn bouncer_dropin(t: &Tuning) -> String {
-    format!("# Managed by FirstBoot (step 08).\n[Service]\nEnvironment=GOMEMLIMIT={}MiB\nMemoryMax={}M\n", t.bouncer_gomemlimit_mib, t.bouncer_memory_max_mb)
+    format!("# Managed by FirstBoot (step 08).\n[Service]\nEnvironment=GOMEMLIMIT={}MiB\nEnvironment=MALLOC_ARENA_MAX=1\nMemoryMax={}M\n", t.bouncer_gomemlimit_mib, t.bouncer_memory_max_mb)
 }
 
 /// The log sources FirstBoot adds to the SSH one that CrowdSec sets up itself: sudo, and nginx's two logs
@@ -1065,7 +1065,7 @@ mod tests {
         ] {
             assert!(c.contains(want), "{want}");
         }
-        assert!(engine_dropin(&tuning(Profile::Lite)).contains("GOMEMLIMIT=80MiB"));
+        assert!(engine_dropin(&tuning(Profile::Lite)).contains("GOMEMLIMIT=64MiB"));
         assert!(engine_dropin(&tuning(Profile::Lite)).contains("MemoryHigh=192M"));
         assert!(bouncer_dropin(&tuning(Profile::Lite)).contains("MemoryMax=64M"));
     }

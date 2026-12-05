@@ -1,0 +1,100 @@
+---
+title: "Overview"
+description: "What FirstBoot is and is not, who it is for, what it changes on your server, what you need, and what alpha means."
+---
+
+import { Aside, Card, CardGrid } from '@astrojs/starlight/components';
+
+FirstBoot turns a blank Ubuntu or Debian VPS into a server you can safely run apps on. You run one command as root. FirstBoot locks the server down, builds a private network, installs a container engine and a web proxy, and then stays on the server as a command line, a small private web panel and an MCP server.
+
+<Aside type="caution" title="Alpha software">
+This is version 0.1.0. FirstBoot has not been audited. Try it on a throwaway VPS first, and keep your provider's own firewall in front of the server. Read [What alpha means](#what-alpha-means) before you rely on it.
+</Aside>
+
+## What FirstBoot is
+
+- **An installer.** 21 steps, numbered 00 to 20. Each one checks what is already done, changes only what it must, proves the result, and undoes itself when it fails. A second run changes nothing, and a run that was cut off resumes where it stopped. See [The installer, step by step](/FirstBoot/getting-started/installer-steps/).
+- **A hardened base.** SSH with keys only, a firewall that drops everything not allowed, kernel settings that reboot a frozen machine, CrowdSec with its firewall bouncer, and security updates that install by themselves.
+- **A private network.** WireGuard with one QR code per device, and Blocky for ad blocking. Every administration page answers on the VPN address only.
+- **A place for apps.** Apps are containers. You deploy one from the catalogue, from a Compose file or from an image. nginx and HTTPS certificates are handled for you. See [the guides](/FirstBoot/guides/).
+- **Tools to look after the server.** A command line (`firstboot`), a panel, backups with a restore test, alerts, updates with a rollback, and an incident mode.
+
+## What FirstBoot is not
+
+- **Not a hosting provider and not a fleet manager.** It looks after one server. There is no multi-server view.
+- **Not a way to run apps outside containers.** Everything you deploy runs in a container.
+- **Not a Cloudflare-style protection layer.** There is no CDN and no web application firewall.
+- **Not a public API.** The panel's API is private and has no documentation. Automation goes through the command line and the MCP server.
+- **Not a replacement for your provider's firewall.** Use both.
+- **Not audited.** See below.
+
+## Who it is for
+
+You are the right reader if you want your own server for a few apps (a status page, a blog, a small shop, a database, a game server) and you do not want to learn every hardening step first. You should be comfortable opening a terminal and pasting commands. You do not need to know nftables, WireGuard or nginx.
+
+It is not made for a team that already runs infrastructure as code, or for servers that must meet a compliance standard.
+
+## The pieces
+
+| Piece | What it does | Runs as |
+|---|---|---|
+| `firstboot` | The installer and every command: apps, VPN, backups, updates, checks. | Your shell (root when it changes the machine) |
+| `firstboot-server` | The private panel: a web interface embedded in one binary. About 4 MB of memory when idle. | Its own user, on a Unix socket behind nginx |
+| `firstboot-mcp` | The MCP server for ChatGPT, Claude and other assistants. About 5 MB when idle. | Its own user, on a Unix socket |
+| `firstboot-helper` | A small root daemon. The panel and the MCP server ask it to run `firstboot` commands, and it runs only the ones on a fixed list. | root, no network listener |
+| nftables | The firewall: a table named `inet firstboot` that drops by default. | The kernel |
+| CrowdSec and its bouncer | Notices attacks and bans the addresses. | Services, on every profile |
+| WireGuard | The private network. | The kernel, `wg-quick@wg0` |
+| Blocky | The DNS resolver of the VPN: ad blocking and a log per device. | A service |
+| Kiri (or Docker Engine) | Runs your containers. Docker Engine is the tested fallback. | A service |
+| nginx | Receives web traffic on ports 80 and 443 and sends it to your apps. | A service |
+| restic | Encrypted backups. | Timers |
+
+The panel and the MCP server never run as root. Read [the architecture](/FirstBoot/reference/architecture/) for the full picture and [the security model](/FirstBoot/reference/security/) for what each piece can and cannot do.
+
+## What happens to your server
+
+The installer works in five phases. The diagram shows where it needs you.
+
+import { Image } from 'astro:assets';
+import journey from '../../../assets/journey.png';
+
+<div class="screenshot"><Image src={journey} alt="Diagram of the installer's steps: preflight, secure the base, private access, apps and names, panel and extras" widths={[480, 720, 974]} sizes="(min-width: 50rem) 50rem, 100vw" /></div>
+
+1. **Preflight and safety (steps 00 and 01).** FirstBoot reads the machine and refuses what it cannot make safe. It changes nothing yet.
+2. **Secure the base (02 to 08).** Packages and time, the admin user, SSH, the firewall, kernel settings, a list of addresses that are never banned, and CrowdSec. The two steps that could lock you out (SSH and the firewall) only stay if a second login works.
+3. **Private access (09 and 10).** WireGuard and Blocky.
+4. **Apps and names (11 to 13).** The container engine, nginx, and a domain with a certificate.
+5. **Panel and extras (14 to 20).** The panel and the MCP server, backups, alerts, a first security check, an optional closing of public SSH, and a summary with a recovery sheet.
+
+When it is done, the server listens to the internet on only these ports:
+
+| Port | Why |
+|---|---|
+| SSH (22 unless you changed it) | You. Keys only, no root login. You can close it later and use the VPN. |
+| 80 and 443 (TCP) | nginx: your apps, and the certificate checks on port 80. |
+| 51820 (UDP) | WireGuard. |
+
+Everything else, including the panel, Blocky and the MCP server's local address, answers on the VPN or on the machine itself. The MCP server also has a public name (`mcp.<your domain>`) when you have a domain; it starts switched off. See [Ports and network](/FirstBoot/reference/ports/).
+
+Every file FirstBoot replaces is copied once to `/var/lib/firstboot/backups` first, and `firstboot undo` puts the last one back. The installer also writes a log with no secrets in `/var/log/firstboot`.
+
+## What you need
+
+In short: a KVM VPS with Ubuntu 22.04 or later or Debian 12 or later, at least 1 GB of memory (2 GB is comfortable), 10 GB of free disk, a public IPv4 address, root or a user with passwordless `sudo`, and an SSH key. A domain is optional. The full list, with what to do when a check refuses, is in [Install on a VPS](/FirstBoot/getting-started/install/).
+
+## What alpha means
+
+- **The code has been exercised in a Docker sandbox, not yet on many real VMs.** The sandbox starts a real Ubuntu or Debian with systemd and runs the real installer, but it shares your computer's kernel. Kernel settings, a reboot, a real network cut during the SSH and firewall steps, and the memory budget of a 1 GB machine need a real VM to prove. The [decisions and measurements](/FirstBoot/project/decisions/) say what was proven and what was not.
+- **Some parts are not built yet.** For example: there is no single command that rebuilds a whole server from a backup (see [Backups and restore](/FirstBoot/operate/backups/)), and FirstBoot cannot yet download and apply its own new release (see [Updates](/FirstBoot/operate/updates/)).
+- **The panel and the command line are still being joined.** Some panel controls ask for command-line options that do not exist yet. The list is in [The panel](/FirstBoot/operate/panel/#what-works-on-a-real-server-in-010).
+- **Nobody has audited it.** Treat it as you would any new software that holds the keys to a server.
+
+<CardGrid>
+  <Card title="Install on a VPS" icon="rocket">
+    Requirements, the one command, the answers file and what to do when the installer stops. [Install on a VPS](/FirstBoot/getting-started/install/)
+  </Card>
+  <Card title="Try it on your computer" icon="laptop">
+    A throwaway server in Docker, and the panel in demo mode. [Try it](/FirstBoot/getting-started/try-it/)
+  </Card>
+</CardGrid>

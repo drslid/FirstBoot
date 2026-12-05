@@ -1,0 +1,236 @@
+---
+title: "The panel"
+description: "A tour of every screen of the private web panel, simple and advanced views, the command palette, undo, roles, and what the panel does through the root helper."
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import { Image } from 'astro:assets';
+import home from '../../../assets/screens/home-desktop-night.png';
+import homeAdvanced from '../../../assets/screens/home-advanced-desktop-night.png';
+import homePhone from '../../../assets/screens/home-phone-night.png';
+import apps from '../../../assets/screens/apps-desktop-night.png';
+import appDetail from '../../../assets/screens/app-detail-desktop-night.png';
+import appDeploy from '../../../assets/screens/app-deploy-desktop-night.png';
+import devices from '../../../assets/screens/network-devices-desktop-night.png';
+import adBlocking from '../../../assets/screens/network-ad-blocking-desktop-night.png';
+import activity from '../../../assets/screens/network-activity-desktop-night.png';
+import deviceActivity from '../../../assets/screens/network-device-activity-desktop-night.png';
+import internet from '../../../assets/screens/security-internet-desktop-night.png';
+import addresses from '../../../assets/screens/security-addresses-desktop-night.png';
+import check from '../../../assets/screens/security-check-desktop-night.png';
+import updates from '../../../assets/screens/system-updates-desktop-night.png';
+import backups from '../../../assets/screens/system-backups-desktop-night.png';
+import alerts from '../../../assets/screens/system-alerts-desktop-night.png';
+import profile from '../../../assets/screens/system-profile-desktop-night.png';
+import access from '../../../assets/screens/system-access-desktop-night.png';
+import palette from '../../../assets/screens/palette-desktop-night.png';
+import appsPhone from '../../../assets/screens/apps-phone-night.png';
+import devicesPhone from '../../../assets/screens/network-devices-phone-night.png';
+
+The panel is a small private web interface for everything you do on the server most weeks. It is one Rust program (`firstboot-server`) with its interface embedded in the binary. It idles at about 4 MB of memory.
+
+It is **private**. It answers on the VPN address only (`http://10.44.0.1/`), never on a public name. It has no public API: the interfaces of FirstBoot are the panel, the command line and the MCP server. To sign in for the first time, see [First sign-in](/FirstBoot/getting-started/first-sign-in/).
+
+<Aside type="caution" title="About the pictures">
+Every picture on this page comes from the panel's **demo mode**. The server name (`srv-paris-01`), the apps, the devices (on a `10.8.0.x` network), the numbers and the version (`1.0.0`) are made up. Your own panel shows your own data, on your VPN network (`10.44.0.0/24` by default). Also, the demo shows controls whose command-line side is not finished: read [What works on a real server in 0.1.0](#what-works-on-a-real-server-in-010).
+</Aside>
+
+## The five entries
+
+The left side of the screen (a bar at the bottom on a phone) has five entries, in plain words:
+
+| Entry | What it is for | Command line |
+|---|---|---|
+| **Home** | The state of the server in one sentence, and what needs you. | `firstboot status` |
+| **Apps** | Deploy, update, roll back, restart and read the logs of your apps. | `firstboot app ...` |
+| **Network** | VPN devices, ad blocking, and what each device looks up. | `firstboot vpn ...`, `firstboot block ...` |
+| **Security** | What the internet can reach, banned and trusted addresses, the security check. | `firstboot ports`, `ban`, `trust`, `check` |
+| **System** | Updates, backups, alerts, the profile, and who may use the panel. | `firstboot update`, `backup`, `alert`, `profile`, `mcp` |
+
+A number next to an entry means something there needs you.
+
+## Home
+
+<div class="screenshot"><Image src={home} alt="The home screen: a sentence about the server, what needs attention, apps, devices and memory" widths={[640, 960, 1440]} sizes="(min-width: 50rem) 50rem, 100vw" /></div>
+
+- **One sentence** about the server, ending with a cursor.
+- **What needs you**: lines such as a failed backup or waiting updates, each with the one action that fixes it (*Retry now*, *Review*).
+- **Apps**: each with its state, memory and a small graph of requests.
+- **Devices**: who is online, the last handshake, the traffic, and guests whose access ends soon.
+- **Memory**: how much is used, and how much belongs to FirstBoot's own stack.
+
+On a phone it is the same screen in one column:
+
+<div class="phones">
+  <div class="screenshot"><Image src={homePhone} alt="The home screen on a phone" widths={[390, 780]} sizes="15rem" /></div>
+  <div class="screenshot"><Image src={appsPhone} alt="The apps list on a phone" widths={[390, 780]} sizes="15rem" /></div>
+  <div class="screenshot"><Image src={devicesPhone} alt="The devices list on a phone" widths={[390, 780]} sizes="15rem" /></div>
+</div>
+
+## Apps
+
+<div class="screenshot"><Image src={apps} alt="The apps list: name, address, state and memory" widths={[640, 960, 1440]} sizes="(min-width: 50rem) 50rem, 100vw" /></div>
+
+The list shows each app, the way people reach it (a public name, or *VPN only*) and a warning when the safety analysis found something, such as a database port published on the server.
+
+An app's page (below) shows its state, a switch **Public** (on: anyone can open it at its public name; off: only the VPN), the certificate and how long it is valid, memory, requests, **Restart** and **Roll back**, and its logs with a **Follow** switch. Log lines come from the app, are shown as plain text and are never treated as instructions.
+
+<div class="screenshot"><Image src={appDetail} alt="An app's page: who can reach it, memory, restart and roll back, and logs" widths={[640, 960, 1440]} sizes="(min-width: 50rem) 50rem, 100vw" /></div>
+
+**Deploy an app** asks where it comes from: the **Catalogue**, a **Compose file** you paste, or an **Image**. Then a name and a switch **Make it public**, which gives the app a name and a certificate.
+
+<div class="screenshot"><Image src={appDeploy} alt="The Deploy an app sheet: catalogue, Compose file or image, a name, and Make it public" widths={[640, 960, 1440]} sizes="(min-width: 50rem) 50rem, 100vw" /></div>
+
+The guides explain each way: [your first app](/FirstBoot/guides/first-app/), [a Compose file](/FirstBoot/guides/compose-file/), [an image](/FirstBoot/guides/image/).
+
+## Network
+
+Three tabs: **Devices**, **Ad blocking** and **Activity**. The details are in [Devices and ad blocking](/FirstBoot/operate/devices-and-ad-blocking/).
+
+### Devices
+
+<div class="screenshot"><Image src={devices} alt="The devices list: name, owner, tunnel type, address, last handshake and traffic" widths={[640, 960, 1440]} sizes="(min-width: 50rem) 50rem, 100vw" /></div>
+
+Each device has a fixed address, a tunnel type (split or full), a last handshake and its traffic. Guests show when their access ends. **Add a device** makes a new one and shows its QR code and file once; a device can be revoked. A device's own page shows what it looks up and lets you choose how much is recorded.
+
+<div class="screenshot"><Image src={deviceActivity} alt="One device's activity: what it looks up and what is recorded" widths={[640, 960, 1440]} sizes="(min-width: 50rem) 50rem, 100vw" /></div>
+
+### Ad blocking
+
+<div class="screenshot"><Image src={adBlocking} alt="Ad blocking: on or off, pause for 5, 30 or 60 minutes, block lists, allowed and blocked sites, and why was this blocked" widths={[640, 960, 1440]} sizes="(min-width: 50rem) 50rem, 100vw" /></div>
+
+Whether blocking is on and how many names it blocks, **Pause** for 5, 30 or 60 minutes, the block lists (each with a switch), a list of sites you always allow or always block (for a limited time if you want), and **Why was this blocked?**: type a site and FirstBoot says which list blocks it and lets you allow it.
+
+### Activity
+
+<div class="screenshot"><Image src={activity} alt="Activity: queries over time, top devices, top sites, top blocked sites, and a live log" widths={[640, 960, 1440]} sizes="(min-width: 50rem) 50rem, 100vw" /></div>
+
+Counts over 24 hours, 7 days or 30 days, the top devices, sites and blocked sites, and a live log of lookups with filters, a search box and a CSV export. The owner can read this: [tell the people who use your VPN](/FirstBoot/operate/devices-and-ad-blocking/#what-the-owner-can-see).
+
+## Security
+
+Three tabs: **Internet**, **Addresses** and **Check**. See also [Incidents and lockdown](/FirstBoot/operate/incidents/).
+
+### Internet: what the internet sees
+
+<div class="screenshot"><Image src={internet} alt="What the internet sees: each open port with why it is open and what guards it" widths={[640, 960, 1440]} sizes="(min-width: 50rem) 50rem, 100vw" /></div>
+
+Every entry the internet can reach, with **why** it is open and **what guards it**, and a switch. Anything open that FirstBoot does not expect is flagged. The command line version is `firstboot ports`.
+
+### Addresses: blocked and trusted
+
+<div class="screenshot"><Image src={addresses} alt="Blocked addresses with why and until when, and trusted addresses that are never banned" widths={[640, 960, 1440]} sizes="(min-width: 50rem) 50rem, 100vw" /></div>
+
+The addresses CrowdSec blocks, each with the reason and when the ban ends, and **Unblock**. You can **Block an address** for a time. **Trusted addresses** are never banned: yours at install time is listed first. You can add an office or a home network.
+
+### Check: the security check
+
+<div class="screenshot"><Image src={check} alt="The security check: a score out of 100 and what to improve, with Fix it buttons" widths={[640, 960, 1440]} sizes="(min-width: 50rem) 50rem, 100vw" /></div>
+
+A score out of 100 over 23 checks (SSH, firewall, open ports, defence, updates, backups, containers, certificates and more). Each finding says why it matters in one sentence. **Fix it** appears only for fixes that are safe. The command line version is `firstboot check`, and `firstboot check --fix <id>` applies one fix.
+
+## System
+
+Five tabs: **Updates**, **Backups**, **Alerts**, **Profile** and **Access**.
+
+### Updates
+
+<div class="screenshot"><Image src={updates} alt="Updates: each component with its installed and available version, update and roll back buttons, and a history" widths={[640, 960, 1440]} sizes="(min-width: 50rem) 50rem, 100vw" /></div>
+
+Each component with its version, **Update** and **Roll back**, the operating system's waiting security updates, and a history. See [Updates](/FirstBoot/operate/updates/).
+
+### Backups
+
+<div class="screenshot"><Image src={backups} alt="Backups: each target with its last backup and last restore test, Back up now and Test a restore" widths={[640, 960, 1440]} sizes="(min-width: 50rem) 50rem, 100vw" /></div>
+
+Each target with its last backup and last restore test, **Back up now**, **Test a restore**, and a reminder that the encryption key was shown once. See [Backups and restore](/FirstBoot/operate/backups/).
+
+### Alerts
+
+<div class="screenshot"><Image src={alerts} alt="Alerts: channels with a Send a test button, quiet hours, and the outside heartbeat" widths={[640, 960, 1440]} sizes="(min-width: 50rem) 50rem, 100vw" /></div>
+
+Where alerts go (ntfy, e-mail), a test button, **quiet hours** and the **outside heartbeat**. See [Alerts](/FirstBoot/operate/alerts/).
+
+### Profile, theme and your account
+
+<div class="screenshot"><Image src={profile} alt="Profile: lite, standard or full; theme; view; and your account" widths={[640, 960, 1440]} sizes="(min-width: 50rem) 50rem, 100vw" /></div>
+
+The profile (`lite`, `standard`, `full`), which sets how much memory FirstBoot's own tools may use; changing it asks for confirmation and lists what changes. The display: theme (night, day, system) and view (simple, advanced). Your account: change your password, sign out.
+
+### Access: users, AI assistants and the audit log
+
+<div class="screenshot"><Image src={access} alt="Users and roles, AI assistants with a Revoke button, and the audit log" widths={[640, 960, 1440]} sizes="(min-width: 50rem) 50rem, 100vw" /></div>
+
+- **Users and roles**, with **Invite someone**. See [Roles](#roles).
+- **AI assistants** you let act on this server, what each may do, when it was last used, and **Revoke**. See [AI assistants (MCP)](/FirstBoot/operate/mcp/).
+- **Audit log** (advanced view, owner only): every sign-in and change, with who did it.
+
+## Simple and advanced views
+
+A switch in the top bar changes the view, and the panel remembers it for your account. **Simple** is the default: plain words and few numbers. **Advanced** adds detail on every screen: for example, the image and the CPU use of an app, the scenario behind a ban, the schedule and the retention of a backup, the update policy of a component, the components, the disk and the memory report on Home, and the audit log.
+
+<div class="screenshot"><Image src={homeAdvanced} alt="The home screen in the advanced view, with components, disk and backup details" widths={[640, 960, 1440]} sizes="(min-width: 50rem) 50rem, 100vw" /></div>
+
+## Find anything: the command palette
+
+Press `Ctrl K` (`Cmd K` on a Mac), or the search button on a phone. Type a few letters.
+
+<div class="screenshot"><Image src={palette} alt="The command palette: go to a screen, or do something" widths={[640, 960, 1440]} sizes="(min-width: 50rem) 50rem, 100vw" /></div>
+
+- **Go to**: any screen, such as *Ad blocking*, *Backups* or *Check*.
+- **Do**: deploy an app, add a device, pause ad blocking for 30 minutes, check for updates, switch to the simple or advanced view, change the theme, sign out. You only see what your role may do.
+- **Found**: apps, devices, domains and addresses that match what you typed.
+
+Use the arrow keys to move, `Enter` to choose and `Esc` to close.
+
+## Undo instead of "are you sure?"
+
+Reversible actions happen at once, and a bar offers **Undo** for 10 seconds. A confirmation dialog appears only for what cannot be undone: changing the profile, and removing a user. Undo calls `firstboot undo`, which puts back the file FirstBoot changed last.
+
+## Roles
+
+| Role | Can do |
+|---|---|
+| **owner** | Everything. Only an owner manages users, invites people and reads the audit log. The last owner cannot be demoted or removed. |
+| **deployer** | Deploy, update, roll back and read the logs of the apps it was given, and nothing else: no devices, no defence settings, no domains, no updates of the server. |
+| **viewer** | Look at everything, change nothing. |
+
+An invitation lets a person choose a password and pair an authenticator app. A password has at least 12 characters, and a sign-in needs the 6-digit code. Five wrong attempts lock an account for 15 minutes.
+
+The panel's protections, in short: passwords hashed with argon2id; a one-time code that works once; a session cookie that is `HttpOnly` and `SameSite=Strict` (and `Secure` behind TLS), 8 hours idle, 7 days at most; every change must come from the panel's own address; every argument is checked against a strict schema; the page loads nothing from a third party; the audit log records sign-ins, changes and refusals. See [the security model](/FirstBoot/reference/security/).
+
+## What the panel does through the root helper
+
+The panel does not run as root and cannot change the machine. When you press a button that changes something, the panel sends the matching `firstboot` command to **`firstboot-helper`**, a small root daemon, over a local socket. The helper:
+
+- knows the panel by the user id of the process that connected, and runs **only the commands on the panel's list**, as root. It checks every word of the command against its expected shape;
+- **refuses** everything else, with exit code 4, even if the panel's code were taken over. Never allowed from the panel: `setup`, `lockdown`, `domain`, `cert`, `ssh`, `doctor`, `backup restore`, `backup targets add`, `update policy`, `app remove`, `app env`, `app shell`, `app follow`, and options such as `--answers`, `--allow-unsafe` and `--ignore-memory`. Those are for the command line, where you are the one typing;
+- takes a Compose file only on standard input, never as a path;
+- allows four commands at once and one change at a time per command group (`app`, `vpn`, `block` and so on). More than that answers "busy". A long change (a deploy, a backup) may run up to 15 minutes, and it finishes even if the panel stopped waiting;
+- writes every request, refused ones too, to `/var/log/firstboot/helper.log` (root only, secrets cut out). The panel's own audit log says who in the panel asked.
+
+If the helper is down, the panel still **reads** (it runs the read-only commands itself, as its own user), and a change answers "helper unavailable". Start it with `sudo systemctl start firstboot-helper`.
+
+The MCP server uses the same helper with a shorter list, a strict subset of the panel's. See [the architecture](/FirstBoot/reference/architecture/).
+
+## What works on a real server in 0.1.0
+
+The panel and the command line were built side by side, and they are being joined. The panel runs `firstboot --json <command>` for each question and each button. In version 0.1.0 some of those commands, or some of their options, do not exist in `firstboot` yet. When one is missing, the screen reports itself as unavailable, or the change fails with an error, and nothing is changed. The demo shows all of them working because it has its own data.
+
+This table was made by comparing the commands the panel sends with `firstboot --help`.
+
+| Where | Works on a real server | Needs a command that is missing: use the command line instead |
+|---|---|---|
+| Home, Apps list and page | The state, the list of apps, devices, the score. | |
+| Apps | Update, roll back, restart, make public or VPN only. | **Deploy** from the catalogue, a Compose file or an image (`firstboot app deploy ...`), the catalogue list, and **logs** with a line count (`firstboot app logs <name>`). |
+| Network, Devices | The list, revoke. | **Add a device** (`firstboot vpn add "Name"`), a device's activity and its recording level. |
+| Network, Ad blocking | Pause and resume for everyone, allow and block a site without an end time (`firstboot block allow`, `block deny`), why a site is blocked. | Pausing one device only, timed rules, adding, removing, enabling and refreshing lists, removing a rule. `firstboot block lists` shows the lists. |
+| Network, Activity | | The statistics and the filtered live log: use `firstboot block log -f`. |
+| Security | Blocked and trusted addresses (add and remove), the check and its safe fixes. | The switches on the **Internet** list that open and close a port. |
+| System, Updates | Check, update a component, roll back. | |
+| System, Backups | The targets, **Back up now**, **Test a restore**. | |
+| System, Alerts | The channels, quiet hours. | The **Send a test** button: use `firstboot alert test`. |
+| System, Profile | Show and change the profile. | |
+| System, Access | Users, roles, invitations, the audit log (the panel's own), AI assistants and **Revoke**. | |
+
+"Works" means that the command and its options exist in 0.1.0. It does not mean that every field of the screen is filled in: on a real server, Home does not yet show the host name, the memory, the disk or the uptime, because `firstboot` does not report them in a form the panel reads. None of this has been used on many real servers yet. See [Status and scope](/FirstBoot/project/status/).

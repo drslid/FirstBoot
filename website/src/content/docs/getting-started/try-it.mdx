@@ -1,0 +1,156 @@
+---
+title: "Try it on your computer"
+description: "Run the real installer in a throwaway Ubuntu in Docker, run the end-to-end test, open the panel in demo mode, and learn what a sandbox cannot prove."
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+
+You do not need a server to try FirstBoot. There are three ways, from the lightest to the most complete:
+
+| Way | What you get | You need |
+|---|---|---|
+| [The panel in demo mode](#the-panel-in-demo-mode) | The real interface with made-up data, in a browser. Nothing is installed. | Rust, Node.js and pnpm |
+| [The Docker sandbox](#the-docker-sandbox) | A throwaway Ubuntu or Debian with systemd, where you run the real installer. | Docker and Rust |
+| [The end-to-end test](#the-end-to-end-test) | The whole journey, run for real and checked, with a fake phone and a test certificate authority. | Docker and Rust |
+
+<Aside type="caution">
+The sandbox runs a **privileged** container. Use a computer you control. Never set `FIRSTBOOT_SANDBOX=1` on a real server: it exists only for containers and it changes what FirstBoot does.
+</Aside>
+
+## The Docker sandbox
+
+The sandbox starts a throwaway Ubuntu "VPS" in Docker, with systemd as PID 1, and runs the real installer in it. SSH listens on `127.0.0.1` only: nothing is published on a public address.
+
+```bash
+git clone https://github.com/drslid/FirstBoot.git && cd FirstBoot
+cargo build -p firstboot-cli
+scripts/sandbox up ubuntu-24        # starts the fake VPS, SSH on 127.0.0.1:2222
+scripts/sandbox install ubuntu-24   # runs `firstboot setup` inside it
+scripts/sandbox ssh ubuntu-24       # opens a shell in it
+scripts/sandbox reset ubuntu-24     # starts again from a blank server
+scripts/sandbox down ubuntu-24      # removes it
+```
+
+### Targets and commands
+
+| Target | System | SSH port (default) | What it is for |
+|---|---|---|---|
+| `ubuntu-24` | Ubuntu 24.04 | 2222 | The default. |
+| `ubuntu-22` | Ubuntu 22.04 | 2223 | The oldest supported Ubuntu. |
+| `debian-12` | Debian 12 | 2224 | The oldest supported Debian. |
+| `alpine` | Alpine | 2225 | No systemd: checks that the installer refuses cleanly with `FirstBoot needs systemd` and exit code 4. |
+
+| Command | What it does |
+|---|---|
+| `up [target]` | Builds the image, starts the container and waits for SSH. The first run makes a key pair in `.sandbox/keys`. |
+| `install [target] [args]` | Copies your `firstboot` binary in and runs `firstboot setup` as the sandbox user with `FIRSTBOOT_SANDBOX=1`. Extra arguments go to `setup`. |
+| `push [target]` | Copies the binary in without running it. |
+| `ssh [target]` | Opens a shell in the container. |
+| `exec [target] <command>` | Runs a command as root in the container. |
+| `kill-step [target]` | Restarts the container at once, like a power cut. The installer must then resume. |
+| `status`, `logs [target]` | The state of systemd, and the container's log. |
+| `reset`, `down [target]` | Start again from a blank server, or remove the container. |
+
+Three variables help when several people test on one machine: `FB_SANDBOX_PREFIX` (the name of the containers and images, default `firstboot-sandbox`), `FB_SANDBOX_PORT_BASE` (the first SSH port, default 2222) and `FIRSTBOOT_BIN` (the binary to copy in, default `target/debug/firstboot`).
+
+### What happens when you install
+
+With no answers file, the installer behaves as it would on a real server. It stops when it needs you:
+
+- **Step 04** asks for a second login. In another terminal, run `scripts/sandbox ssh ubuntu-24` within four minutes. Step 05 asks the same thing: do it again.
+- **Step 09** waits for a first VPN handshake. A container has no phone, so give it a fake one: see the end-to-end test.
+- **Step 13** waits for a domain choice.
+
+To go through unattended, make an answers file and give it to the installer:
+
+```bash
+KEY="$(cat .sandbox/keys/id_ed25519.pub)"
+cat > answers.json <<EOF
+{"ssh_keys":["$KEY"],"extra":{"ssh_confirm":"unattended","domain_mode":"skip","unguarded_session":"true","vpn_wait_seconds":"120"}}
+EOF
+docker cp answers.json firstboot-sandbox-ubuntu-24:/root/answers.json
+scripts/sandbox install ubuntu-24 --answers /root/answers.json
+```
+
+Every answer is explained in [Install on a VPS](/FirstBoot/getting-started/install/#the-answers-file). Steps 14 to 20 need the panel, the MCP server and the root helper next to `firstboot` in the container. Copy them with `docker cp` after you build them (use a release build of the panel: a debug build reads its interface from the build machine's disk).
+
+### How a privileged container shares the kernel
+
+A Docker container is not a virtual machine. It runs on **your computer's kernel**. A container that systemd runs in needs `--privileged`, `--cgroupns=host` and a writable `/sys/fs/cgroup`, which is a lot of access. Two things keep this safe enough for a test:
+
+- **Sandbox mode.** `FIRSTBOOT_SANDBOX=1` makes FirstBoot *report* host-wide settings instead of writing them. The installer also refuses sandbox mode outside a container (`sandbox mode is only for containers, and this machine is not one`), and it refuses to run in a container without it.
+- **Its own network.** The container has its own network namespace, so the firewall rules, WireGuard interface and ports it creates are not those of your computer.
+
+What sandbox mode skips, and why:
+
+| Step | What is skipped | Why |
+|---|---|---|
+| 00 | The clock check and the provider detection. | The container sees the host's clock and hardware data. |
+| 02 | zram swap, swappiness, the low-memory killer, time sync. | Host-wide kernel settings. |
+| 06 | Every kernel setting (`sysctl`). | The kernel belongs to the host. It is reported, not written. |
+| 08 | The ban test, when the bouncer's rules cannot be loaded. | Depends on the host kernel's nftables. |
+| 09 | The WireGuard interface, when the host's kernel cannot create one. | The configuration is rendered and nothing else is claimed. |
+
+The memory the container sees is the host's, so the memory budget of a small server is not tested.
+
+The sandbox mounts volumes on `/var/lib/docker`, `/var/lib/containerd` and `/var/lib/kiri` because container engines need a real file system, not an overlay.
+
+**The user-namespace note.** Some Docker daemons remap user namespaces, so root inside an image is a high user id outside. The sandbox starts the container with `--userns=host` and a start-up script shifts the file owners back, so `sudo` and `ssh` work. This is automatic. On a normal Docker host it does nothing.
+
+## The end-to-end test
+
+```bash
+cargo build -p firstboot-cli
+tests/e2e/journey.sh                 # ubuntu-24, steps 00 to 12
+tests/e2e/journey.sh debian-12 13    # another system, up to step 13
+```
+
+It runs the whole journey for real, then checks it:
+
+1. Starts a blank server with systemd as PID 1.
+2. Starts a local ACME test server (Pebble) on a Docker network, so certificates can be issued without a real domain.
+3. Runs `firstboot setup` with an answers file. When step 09 waits for a handshake, a fake phone, a network namespace running WireGuard with the configuration FirstBoot generated (`tests/e2e/phone.sh`), connects.
+4. **Runs it a second time and compares the SHA-256 of every file under `/etc` and `/var/lib/firstboot`.** A second run must change nothing.
+5. Deploys `uptime-kuma` on `status.firstboot-e2e.com`, and checks that HTTPS answers with a certificate issued by the test authority.
+6. Removes everything it made (containers, network, image). Set `KEEP=1` to keep them.
+
+It needs Docker, a built `firstboot`, and it pulls the Pebble images on first use. Its containers are named `fbe2e-*`.
+
+## The panel in demo mode
+
+Demo mode keeps everything in memory and shows the same data as the pictures in these docs: a server called `srv-paris-01`, three apps and four devices. Changes stick until the server stops, and **Undo** works.
+
+```bash
+cd web && pnpm install && pnpm build && cd ..      # builds web/dist
+cargo build --release -p firstboot-server          # embeds it in the binary
+target/release/firstboot-server --demo --listen 127.0.0.1:8480
+```
+
+Open `http://127.0.0.1:8480`. The panel refuses to listen on any other address than `127.0.0.1`.
+
+The demo has three accounts. They exist only with `--demo`:
+
+| User | Role | Password | Authenticator key (for the 6-digit code) |
+|---|---|---|---|
+| `owner` | owner | `demo-owner-password` | `firstboot-demo-owner` |
+| `dev` | deployer for `shop` and `uptime-kuma` | `demo-deployer-password` | `firstboot-demo-deployer` |
+| `viewer` | viewer | `demo-viewer-password` | `firstboot-demo-viewer` |
+
+The keys are plain text. `node web/tests/totp.mjs owner` prints the code to type right now. For work on the interface, `pnpm dev` in `web/` serves it with hot reload and sends `/api` to the demo server on port 8480.
+
+<Aside type="note">
+Demo data is not your server. The demo shows features, such as per-device activity and block-list editing, that need command-line support which a real server may not have yet. [The panel](/FirstBoot/operate/panel/#what-works-on-a-real-server-in-010) says which ones.
+</Aside>
+
+## What the sandbox cannot prove
+
+A sandbox shows that the steps run in order, that a second run changes nothing, that a run killed in the middle resumes, and that the files and rules are the ones intended. It cannot prove:
+
+- the kernel settings, zram, the low-memory killer, time sync, and a reboot with all of it in place;
+- the dead-man's switch against a **real network cut** (the container's SSH is local);
+- the memory budget of a 1 GB machine;
+- WireGuard from a real phone, and a Let's Encrypt certificate for a real domain (the test uses Pebble);
+- a real deSEC account, a delivered notification, an SMTP relay, a Cloudflare R2 bucket, an rclone remote, and a restore on a fresh VPS;
+- `arm64`, and Kiri on Debian 12 and Ubuntu 22.04.
+
+Real exposure, reboot behaviour and memory limits need a real VM. The decision notes list what was measured and on which machine: [Decisions and measurements](/FirstBoot/project/decisions/).

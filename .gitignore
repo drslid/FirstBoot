@@ -17,3 +17,7 @@
 !/docs/assets/screens/network-ad-blocking-phone-night.png
 /web/node_modules/
 /web/dist/
+/website/node_modules/
+/website/dist/
+/website/.astro/
+.preview/

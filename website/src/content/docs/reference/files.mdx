@@ -1,0 +1,177 @@
+---
+title: "Files and paths"
+description: "Every path FirstBoot reads or writes: configuration, state, logs, certificates, backups, systemd units, nginx files and firewall drop-ins, with the mode, the owner and the step or command that creates it."
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+This page lists what FirstBoot puts on the server, grouped by area. "Step" is the installer step that creates the file (see [Architecture](/FirstBoot/reference/architecture/#the-journey-steps-00-to-20)). "Command" is a `firstboot` command that creates or changes it later. The owner is `root` unless the table says otherwise. A file FirstBoot changes is saved once in `/var/lib/firstboot/backups`, and `firstboot undo` puts it back.
+
+<Aside type="tip">
+The backup job saves `/etc/firstboot`, `/var/lib/firstboot`, `/etc/wireguard`, `/etc/nginx/conf.d/firstboot-apps`, `/etc/blocky` and `/srv/apps`, plus the panel's and the MCP server's data folders. Only the backup password file (`vault/backup.pass`) is left out, so keep a copy of that password away from the server. The rest of the vault, such as the SFTP key and S3 keys, is in the backup, and the backup is encrypted with that password.
+</Aside>
+
+## Configuration: `/etc/firstboot`
+
+| Path | Mode | Created by | What it holds |
+|---|---|---|---|
+| `/etc/firstboot/` | `0755` | step 01 | The folder |
+| `exceptions.json` | `0600` at step 07, `0644` after `trust` | step 07, `trust` | Addresses that are never banned |
+| `nftables.nft` | `0644` | step 05 | The whole firewall ruleset |
+| `nft.d/00-firstboot.nft`, `10-exceptions.nft`, `20-<owner>.nft` | `0644` | steps 05, 07, 09, 12 | Drop-ins loaded with the firewall: exception sets, open ports |
+| `ports.json` | `0644` | `app port` | Non-web ports you confirmed for apps |
+| `docker-user-allow.conf` | `0644` | step 11, `app port` | Ports the `DOCKER-USER` guard lets through |
+| `runtime.json` | `0644` | step 11 | The conformance report of the container engine |
+| `profile.json` | `0644` | `profile set` | The profile chosen with the command |
+| `devices/devices.json` | `0600` | step 09, `vpn` | The registry of VPN devices |
+| `devices/<name>.conf`, `.png` | `0600` (folder `0700`) | step 09, `vpn add` | A device's WireGuard file and QR code. Holds the device's private key |
+| `vpn/peers.json`, `vpn/guests.json`, `vpn/server.json` | `0644` | `vpn` | Older device registry, guest expiry, endpoint and DNS of the server |
+| `certs/<name>/fullchain.pem`, `privkey.pem` | `0644`, `0600` (folder `0750`) | steps 13, 14, `domain`, `cert renew` | The certificate of a name |
+| `certs-staging/` | | step 13 | Certificates from the CA's staging directory |
+| `domains.json` | `0644` | `domain` | Names and the apps they point to |
+| `updates.json` | `0644` | `update policy` | The update policy of each component |
+| `components.yml` | | you | Optional override of component versions, read by `update` |
+| `backup.json` | `0644` | step 16, `backup targets` | The backup targets and paths |
+| `alerts.json` | `0600` | step 17, `alert set` | ntfy topic, e-mail settings, quiet hours. The topic works like a password |
+| `heartbeat.env` | `0600` | step 17 | The address pinged every 5 minutes |
+| `blocky/allowlist.txt`, `denylist.txt` | | `block allow`, `block deny` | The rules `firstboot block` writes |
+| `panel/` | `0750`, `root:firstboot-mcp` | step 14 | Holds `users.json` |
+| `panel/users.json` | `0640`, `root:firstboot-mcp` | `mcp sync-users` | The panel's users, converted for the MCP server |
+| `mcp/clients.json` | `0600` | step 14, `mcp grant`, `mcp disable` | The registry of static MCP tokens and the global switch |
+| `mcp/oauth.json` | | `firstboot-mcp` | OAuth clients and grants |
+| `mcp/run/` | `2770`, `root:firstboot-mcp` | step 14 | The folder the MCP server reads |
+| `mcp/run/clients.json` | `0640`, `root:firstboot-mcp` | `mcp` | A readable copy of the registry |
+| `mcp/run/allow.conf`, `allow.nft` | | `firstboot-mcp allowlist` | The vendors' address list for the public endpoint |
+
+## State: `/var/lib/firstboot` (mode `0700`)
+
+| Path | Mode | Created by | What it holds |
+|---|---|---|---|
+| `state.json` | `0600` | the runner | Which steps are `running`, `done`, `waiting`, `failed` or `skipped` |
+| `lock` | `0600` | step 01 | The lock that keeps two installers apart |
+| `facts.json` | `0600` | step 00 | OS, memory, profile, provider, your address |
+| `backups/` | `0700` | step 01 | The first copy of every file FirstBoot changed; `undo` reads it |
+| `deadman/` | `0700` | steps 04, 05 | The saved files and revert scripts of the dead-man's switch |
+| `confirmed/` | `0700` | steps 04, 05 | Markers that a change was confirmed by a second login |
+| `slim.json` | `0600` | step 02 | What the automatic slimming removed |
+| `defence.json` | `0600` | step 08 | What step 08 configured |
+| `domain.json` | `0644` | step 13 | The domain wizard's state |
+| `acme/<directory>.json` | `0600` (folder `0700`) | `firstboot-acme` | The ACME account key, one per CA directory |
+| `acme-ledger.json` | `0600` | step 13 | Certificate attempts, counted before each call (4 per name per hour, 20 per day) |
+| `skipped.json` | `0644` | step 15 | What you skipped |
+| `audit-baseline.json` | `0600` | step 18 | The first score and report |
+| `vault/` | `0700` | step 16 | Backup password, SFTP key and pinned host key, S3 keys |
+| `vault/backup.pass`, `backup_ed25519`, `backup_known_hosts`, `backup-<name>.env` | `0600` | step 16, `backup targets add` | The secrets of the backup |
+| `backup-status.json` | `0644` | `backup` | Last backup and last restore test per target |
+| `restore-test/` | | `backup test` | A scratch folder for the monthly restore test |
+| `app-backups/<app>/` | | `app deploy`, `update`, `remove` | A tarball of an app's data before a change |
+| `alert-queue.jsonl` | | `alert send` | Alerts held during quiet hours |
+| `update-history.json` | `0644` | `update apply` | What was updated and when |
+| `lockdown.json` | `0600` | `lockdown` | Exists while lockdown is on |
+| `panel-setup-token` | `0600` | step 14 | The setup token, until the first owner exists |
+| `vpn/clients/` | `0700` | older `vpn` | Older client files |
+| `runtime-before.json` | `0600` | step 11 | Whether Kiri was there before FirstBoot |
+| `crowdsec-key.asc`, `server-tls-failed.json`, `conformance/` | | steps 08, 14, 11 | Working files |
+
+## Logs
+
+| Path | Mode | Created by | What it holds |
+|---|---|---|---|
+| `/var/log/firstboot/` | `0700` | step 01 | The folder |
+| `/var/log/firstboot/firstboot.log` | `0600` | step 01 | What the steps did, with no secrets |
+| `/var/log/firstboot/helper.log` | `0600` | the helper | One JSON line per helper request, rotated once at 8 MiB |
+| `/var/log/blocky/` | | step 10 | The per-client CSV query log, 14 days |
+| `/var/lib/firstboot-panel/audit.log` | `0600`, `firstboot-panel` | the panel | Sign-ins, changes and refusals |
+| `/var/lib/firstboot-mcp/audit.jsonl` | `0600`, `firstboot-mcp` | the MCP server | Every tool call, rotated at 10 MB to `.1` |
+
+## Panel and MCP data
+
+| Path | Owner and mode | What it holds |
+|---|---|---|
+| `/var/lib/firstboot-panel/` | `firstboot-panel`, `0700` | `state.json` (users, hashes, sessions, recovery-code hashes), `audit.log`, `setup-token` until the first owner exists |
+| `/var/lib/firstboot-mcp/` | `firstboot-mcp`, `0700` | `signing.key` (Ed25519 seed, `0600`), `approvals/<id>.json`, `audit.jsonl`, `disabled` (the panic switch) |
+| `/run/firstboot/helper.sock` | `root:firstboot-helper`, `0660` (folder `0750`) | The helper's socket |
+| `/run/firstboot-panel/panel.sock` | `firstboot-panel` | The panel's socket |
+| `/run/firstboot-mcp/mcp.sock` | `firstboot-mcp` | The MCP server's socket |
+
+## Apps: `/srv/apps/<name>/`
+
+| Path | Mode | What it holds |
+|---|---|---|
+| `stack.yml` | `0644` | The Compose file with the `x-firstboot` block. See [Stack definition](/FirstBoot/reference/stack-yml/) |
+| `stack.prev.yml` | `0644` | The version before the last deploy, for `app rollback` |
+| `.env` | `0600` | Variables and generated secrets, never printed |
+| `data/` | | Bind mounts only. Backed up with the app |
+
+## Certificates and web
+
+| Path | Mode | Created by | What it holds |
+|---|---|---|---|
+| `/var/www/firstboot-acme/` | `0755` | step 12 | The webroot for HTTP-01 challenges; tokens are removed even on failure |
+| `/var/www/firstboot/index.html` | `0644` | step 12 | The placeholder page |
+| `/etc/nginx/conf.d/firstboot.conf` | `0644` | step 12 | HTTP-level settings, TLS, the two default servers |
+| `/etc/nginx/conf.d/firstboot-admin.conf` | `0644` | step 12 | The admin listener on the VPN address |
+| `/etc/nginx/conf.d/firstboot-panel.conf` | `0644` | step 14 | The panel's server block (VPN only) |
+| `/etc/nginx/conf.d/firstboot-mcp.conf` | `0644` | step 14 | The public MCP endpoint, when a domain exists |
+| `/etc/nginx/conf.d/firstboot-apps/<app>.conf` | `0644` | `app deploy`, `domain attach` | The proxy file of an app |
+| `/etc/nginx/snippets/firstboot-acme.conf`, `firstboot-vpn-only.conf`, `firstboot-security-headers.conf`, `firstboot-hsts.conf` | `0644` | step 12 | Reusable snippets |
+| `/etc/nginx/nginx.conf` | `0644` | step 12 | Edited in place: `worker_processes` and the http-level lines `firstboot.conf` now owns |
+| `/etc/nginx/sites-enabled/default` | `0644` | step 12 | Replaced by a stub |
+| `/etc/systemd/system/nginx.service.d/firstboot.conf` | `0644` | step 12 | Memory limits, start order after WireGuard |
+| `/etc/sysctl.d/60-firstboot-nginx.conf` | `0644` | step 12 | `net.ipv4.ip_nonlocal_bind = 1` |
+
+## System settings
+
+| Path | Created by | What it holds |
+|---|---|---|
+| `/etc/ssh/sshd_config.d/00-firstboot.conf` (`0644`) | step 04 | SSH hardening |
+| `/etc/sysctl.d/99-firstboot-hardening.conf` (`0644`) | step 06 | Kernel hardening |
+| `/etc/sysctl.d/90-firstboot-memory.conf`, `/etc/systemd/zram-generator.conf.d/50-firstboot.conf`, `/etc/systemd/journald.conf.d/50-firstboot.conf` | step 02 | Memory tuning, zram, journald limits |
+| `/etc/apt/apt.conf.d/20auto-upgrades`, `52firstboot-unattended-upgrades` | step 02 | Security updates only, no automatic reboot |
+| `/etc/sudoers.d/<admin user>` (`0440`) | step 03 | Passwordless sudo for the admin user, when needed |
+| `<admin home>/.ssh/authorized_keys` (`0600`) | step 03 | The SSH keys you gave |
+| `/etc/wireguard/wg0.conf` (`0600`; folder `0700`) | step 09 | The server's interface and the peers |
+| `/etc/blocky/blocky.yml`, `/etc/blocky/lists/custom-allow.txt`, `custom-deny.txt` (`0644`) | step 10 | Blocky's configuration and its custom lists |
+| `/etc/docker/daemon.json` | step 11 | Engine settings |
+| `/etc/crowdsec/config.yaml.local`, `acquis.d/firstboot.yaml`, `bouncers/crowdsec-firewall-bouncer.yaml` (`0600`) | step 08 | CrowdSec's tuning, log sources, bouncer key |
+| `/etc/apt/keyrings/crowdsec.asc`, `/etc/apt/sources.list.d/crowdsec_crowdsec.list`, `/etc/apt/preferences.d/crowdsec` | step 08 | The CrowdSec repository, its key and a pin |
+| `/etc/apt/keyrings/docker.asc`, `/etc/apt/sources.list.d/docker.list` | step 11 | Docker's repository, only on the fallback path |
+| `/etc/msmtprc` (`0600`) | step 17 | The e-mail relay, if you set one |
+
+## Programs and units
+
+| Path | Created by | What it is |
+|---|---|---|
+| `/usr/local/bin/firstboot`, `firstboot-server`, `firstboot-mcp`, `firstboot-helper` (`0755`) | `install.sh`, step 14 | The programs |
+| `/usr/local/bin/firstboot-helper-run` | step 14 | The helper's client, named so that it takes the words directly |
+| `/usr/local/bin/blocky`, `/usr/local/bin/docker`, `/usr/local/lib/docker/cli-plugins/docker-compose` (`0755`) | steps 10, 11 | Pinned third-party binaries |
+| `/usr/local/lib/firstboot/` (`0755`) | steps 11, 16, 17 | `docker-user-guard`, `backup-prune.sh`, `weekly-summary.sh` |
+| `/var/cache/firstboot/downloads/` | steps 10, 11 | Verified downloads |
+| `/root/firstboot-recovery.md` (`0600`) | step 20 | The recovery sheet. Print it, then delete it |
+
+Units are in `/etc/systemd/system/` (`0644`):
+
+| Unit | Step | Purpose |
+|---|---|---|
+| `firstboot-deadman.service`, transient `firstboot-deadman-<name>` timers | 04, 05 | Revert unconfirmed SSH and firewall changes |
+| `firstboot-nftables.service` | 05 | Loads the firewall at boot |
+| `blocky.service` | 10 | The DNS filter |
+| `firstboot-docker-user.service` | 11 | The `DOCKER-USER` guard |
+| `firstboot-cert-renew.service`, `.timer` | 13 | `firstboot cert renew` at 03:00 and 15:00, with a random delay of up to an hour |
+| `firstboot-helper.service`, `firstboot-panel.service`, `firstboot-mcp.service` | 14 | The three servers |
+| `firstboot-users-sync.service`, `.path` | 14 | Copies the panel's users for the MCP server when `state.json` changes |
+| `firstboot-mcp-allowlist.service`, `.timer` | 14 | Refreshes the vendors' address list daily |
+| `firstboot-backup.*`, `firstboot-backup-test.*`, `firstboot-backup-prune.*`, `firstboot-backup-failed.service` | 16 | Nightly backup (03:30), monthly restore test, weekly pruning, an alert on failure |
+| `firstboot-alert-flush.*`, `firstboot-weekly-summary.*`, `firstboot-heartbeat.*` | 17 | Held alerts every 15 minutes, the weekly summary, the outside heartbeat every 5 minutes |
+| `crowdsec.service.d/10-firstboot.conf`, `crowdsec-firewall-bouncer.service.d/10-firstboot.conf` | 08 | Memory limits of the engine and the bouncer |
+
+## Variables
+
+| Variable | Meaning |
+|---|---|
+| `FIRSTBOOT_ROOT` (or the hidden `--root`) | Take every path under this directory; used by tests |
+| `FIRSTBOOT_SANDBOX=1` | Sandbox mode (a container; host-wide settings are only reported) |
+| `FIRSTBOOT_BIN` | The `firstboot` command the panel or the library calls |
+| `FIRSTBOOT_NO_SLIM=1` | Skip the automatic slimming |
+| `FIRSTBOOT_BLOCKY_API` | Blocky's API address, if it is not in `/etc/blocky/blocky.yml` |
+| `FIRSTBOOT_VERSION`, `FIRSTBOOT_NO_SETUP=1`, `FIRSTBOOT_RELEASE_URL` | Options of `install.sh` |

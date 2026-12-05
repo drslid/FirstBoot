@@ -1,0 +1,113 @@
+---
+title: "Status and scope"
+description: "FirstBoot is alpha software. What is implemented for each installer step and command, what has been proven and how, what has not been tested or built, and the known gaps."
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="caution" title="Alpha">
+FirstBoot is at version 0.1.0 and is alpha software. It has not had an independent security audit. Try it on a throwaway VPS before you rely on it, and keep your provider's cloud firewall in front of it. Everything below is dated 5 December 2026.
+</Aside>
+
+"Proven" on this page means: run for real in the Docker sandbox (Ubuntu with systemd as PID 1, sandbox mode on), with the ADR that records it. The sandbox shares the host's kernel, so it cannot prove anything that needs a real virtual machine. That limit is repeated where it matters.
+
+## The installer, step by step
+
+All 21 steps are implemented. The table says what the sandbox runs showed and what they could not show.
+
+| Step | What was proven in the sandbox | Not proven |
+|---|---|---|
+| 00 Preflight | Refuses unsupported systems, picks the profile | Behaviour on a real KVM VPS and on `arm64` |
+| 01 Session safety | Lock, private state and log; a run killed in the middle resumes | |
+| 02 System baseline | Packages, journald limits, security-only upgrades; sandbox mode writes no `kernel.*`, `vm.*`, zram or time setting | zram, earlyoom, chrony, hostname and time zone on a real machine. The zsh and Starship shell is not built |
+| 03 Admin user | Runs in order with the others; the admin user's key is the one that logs in at step 04 | |
+| 04 SSH hardening | Key login works; password and root login refused; a kill during the step is undone by the boot unit | The dead-man's switch on a real network cut |
+| 05 Firewall | `inet firstboot` loaded with policy drop; CrowdSec hooks before it | A reboot with the unit on a real VM |
+| 06 Kernel hardening | Rendered and compared; sandbox mode reports instead of writing | Everything real: the kernel keys, the reboot on a panic |
+| 07 Exceptions | Exceptions rendered for nftables and CrowdSec | An allowlisted address that is already in the community set |
+| 08 Defence | CrowdSec and bouncer install, allowlist, hook order, idempotence, resume after a half-configured dpkg | The memory budget on a real 1 GB machine, the community list arriving (up to about two hours), the fallback for CrowdSec older than 1.6.8 |
+| 09 WireGuard | `wg0` up, a device with its QR code, a handshake from a network namespace | A phone, a reboot |
+| 10 Private DNS | Blocky answers on the VPN address; the per-client log names the device | Memory under real DNS load |
+| 11 Runtime | Kiri passes the eight conformance checks; the Docker fallback works and passes the same checks; the `DOCKER-USER` guard drops outside connections | Kiri on Debian 12 and Ubuntu 22.04, `arm64`, a reboot |
+| 12 Reverse proxy | nginx 1.24: closed on unknown names, TLS 1.1 refused, the admin listener answers a VPN source and refuses another | HTTP/3, nginx from nginx.org |
+| 13 Domain | The DNS check, then a staging and a real certificate from Pebble (a test ACME server), ARI renewal | A real Let's Encrypt certificate, a real deSEC account |
+| 14 Panel and MCP | Helper, panel and MCP server run as their users on sockets; owner sign-up with a computed TOTP code; the local MCP mode; kill and resume | The public MCP endpoint's certificate from a CA, a real assistant |
+| 15 Skipped items | Same list on every run | |
+| 16 Backups | Local folder and SFTP targets, `restic check`, the timers and the failure alert | A Cloudflare R2 bucket, a Google Drive remote, **restoring on a fresh VPS** |
+| 17 Alerts | The settings, quiet hours, the flush timer and the heartbeat | A delivered notification, a real SMTP relay |
+| 18 Audit | The first score kept as a baseline | |
+| 19 SSH through the VPN only | Closes public SSH after a real handshake; the confirmation from a VPN session makes it permanent; `--off` reopens it | |
+| 20 Summary | The receipt and the recovery sheet, with no secret in it | |
+
+A second full `firstboot setup` changed no file under `/etc`, `/var/lib/firstboot*` or `/usr/local/{bin,lib/firstboot}` (the lock file and `state.json` aside, and the folders of CrowdSec and the certificates, which change by themselves). Sources: [ADR 0003](https://github.com/drslid/FirstBoot/blob/main/docs/adr/0003-base-steps-notes.md) (steps 00 to 08, Ubuntu 24.04, Ubuntu 22.04 and Debian 12), [ADR 0004](https://github.com/drslid/FirstBoot/blob/main/docs/adr/0004-apps-steps-notes.md) (09 to 13, Ubuntu 24.04), [ADR 0005](https://github.com/drslid/FirstBoot/blob/main/docs/adr/0005-final-steps-notes.md) (14 to 20, Ubuntu 24.04) and [ADR 0006](https://github.com/drslid/FirstBoot/blob/main/docs/adr/0006-root-helper.md) (the helper).
+
+## Commands
+
+These commands exist. Most are covered by unit tests that run against a fake system layer: `status`, `setup` (also `resume`), `app` (`list`, `deploy`, `logs`, `restart`, `update`, `rollback`, `env`, `port`, `hide`, `expose`, `remove`, `shell`, `follow`), `domain`, `cert`, `vpn`, `block`, `trust`, `ban`, `ssh`, `backup` (`now`, `list`, `test`, `restore`, `targets`), `update` (`check`, `apply`, `rollback`, `policy`), `alert`, `mcp`, `profile`, `ports`, `check`, `lockdown`, `unlock`, `doctor`, `undo`, `logs`, `help`, `completions`, `man` and `version`. See [Command line](/FirstBoot/reference/cli/).
+
+Which of them ran against a real systemd machine is narrower: `setup`, `app deploy` with a domain (in the end-to-end test, with a certificate from Pebble), `ssh vpn-only`, `trust add`, `backup now`, `backup targets` and `backup test`, `alert status`, `check` and `mcp grant`, plus the reads (`status`, `ports`) through the helper. The rest are tested in units only.
+
+### What does not exist yet
+
+| Missing | Notes |
+|---|---|
+| `firstboot restore` | Rebuilding a whole server on a new VPS from a backup. `backup restore` exists and restores files into a folder (or in place), but the rebuild is not built, although some messages mention it |
+| `firstboot uninstall` | Putting the original files back. `firstboot undo` reverts one file at a time |
+| `firstboot self-update` | `firstboot update apply` for FirstBoot itself and for Blocky answers "verified downloads are not available yet" and changes nothing. Packages (nginx, CrowdSec, Kiri, restic, rclone) update through apt |
+| `firstboot recover` | Only `undo`, `lockdown`, `unlock` and `ssh vpn-only --off` exist |
+| A follow timer | `app follow` records the tag; `app follow --check` checks once. No timer runs it |
+
+### The panel
+
+The panel is built and tested (about 30 tests, and a script that visits every screen with a headless Chrome). Screens that are **missing**: domains, SSH keys, lockdown, and approvals for MCP actions (decide them with `firstboot mcp approvals`). Not built: WebAuthn passkeys, Web Push, and a panel that polls a long change instead of waiting 120 seconds (the helper allows 900).
+
+## What is proven, and how
+
+| Where | What it runs |
+|---|---|
+| `cargo test --workspace` | About 590 test functions across the seven crates: the step runner, every step on a temporary root, the CLI with a fake system, the helper's allowlist and daemon, the panel's authentication, lockout, CSRF and roles, and the MCP server's tools, OAuth flow and hostile inputs |
+| `ci.yml`, job `rust` | `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` |
+| `ci.yml`, job `shell` | `shellcheck` on `install.sh`, `scripts/sandbox` and the test scripts |
+| `ci.yml`, job `web` | The panel's interface: `pnpm check` and `pnpm build` (a 150 KB budget on the gzipped JavaScript) |
+| `ci.yml`, job `website` | This site builds |
+| `ci.yml`, job `sandbox` | Builds the CLI, starts an Ubuntu 24.04 container with systemd, runs `firstboot setup --only 00` twice. The second run must change nothing |
+| `pages.yml` | Publishes this site to GitHub Pages when `website/` changes |
+| `release.yml` | On a `v*` tag: builds `x86_64` and `aarch64` (musl) archives, writes `SHA256SUMS`, attests the build, publishes the release |
+| `tests/e2e/journey.sh` | Run by hand, not in CI. A blank Ubuntu with systemd, a "phone" in a network namespace that connects to WireGuard, Pebble as the ACME server, then steps 00 to 12 (or the step you give), a second run that must change no file, and `uptime-kuma` deployed on an HTTPS name whose certificate Pebble issued |
+| MCP conformance | Tests with the `rmcp` client run in `cargo test`. An independent Python OAuth and MCP client and a script for the official MCP Inspector are in the repository, to run by hand against a demo server |
+
+## What is not tested
+
+- **Real Let's Encrypt.** Only Pebble, a test server: no rate limits, no real validation from several networks, no CAA. The first real run needs a public name.
+- **Real assistants.** ChatGPT and Claude were not clicked through. The OAuth flow was tested against standards-based clients, and the vendors' menus are written from their documentation.
+- **Cloudflare R2 and Google Drive** backups. SFTP and local folders are tested.
+- **A restore on a fresh VPS.** A test restore into a scratch folder runs monthly, but a full rebuild is not tested.
+- **Anything that needs a KVM VM:** kernel settings, zram, reboot behaviour, the dead-man's switch on a real network cut, the real memory budget (the 1 GB numbers come from a container on a shared host: see [Profiles and memory](/FirstBoot/reference/profiles-and-memory/)).
+- **Other platforms.** Steps 09 to 20 ran on Ubuntu 24.04 only. Debian 12 and Ubuntu 22.04 were run for steps 00 to 08. `arm64` was not run, although the release builds it.
+- **Time.** Long-term memory (days of CrowdSec, hub updates), the scheduled community-list pull, and renewal near expiry.
+- **A security audit.** None, independent or otherwise.
+
+## Known gaps
+
+These are inconsistencies found while writing this documentation. They are listed in the order they are most likely to matter.
+
+- The profile chosen by the installer is stored in `/var/lib/firstboot/facts.json`, but `firstboot profile` and `doctor --memory` read `/etc/firstboot/profile.json` and assume `standard` without it.
+- The installed CrowdSec tuning is not exactly the measured one in ADR 0001 (see [Profiles and memory](/FirstBoot/reference/profiles-and-memory/#the-measured-budget)).
+- nginx comes from the distribution's package; ADR 0002 decided on nginx.org's mainline repository. The generated proxy uses `keepalive 64` per upstream, where the ADR found that 64 collapses under 400 connections and recommends 512.
+- `firstboot block allow` and `block deny` write `/etc/firstboot/blocky/allowlist.txt` and `denylist.txt`, while the Blocky configuration written by step 10 lists `/etc/blocky/lists/custom-allow.txt` and `custom-deny.txt`.
+- `firstboot check` looks for certificates in `/var/lib/firstboot/certs`; they are in `/etc/firstboot/certs`.
+- The helper's panel allowlist has `ports open` and `ports close`, which the CLI does not accept.
+- `firstboot mcp grant` offers four scopes; the OAuth page offers six.
+
+## Roadmap
+
+A list of what would come next, not a schedule.
+
+1. Close the known gaps above, starting with the profile, the Blocky lists and the certificate check.
+2. Run the whole journey on real KVM VMs (Ubuntu 22.04 and 24.04, Debian 12, `x86_64` and `arm64`), and measure the real memory budget on a 1 GB machine.
+3. Build `restore`, `uninstall` and a verified `self-update`, and test a restore on a fresh VPS.
+4. Add the missing panel screens (domains, SSH keys, lockdown, approvals) and let the panel poll long changes.
+5. Harden the helper: fuzz the request parser, drain on restart, an append-only audit log.
+6. Split the MCP server into a public process and a signing core.
+7. Run against real Let's Encrypt, real ChatGPT and Claude, R2 and Google Drive, and fix what breaks.
+8. Optional extras from the design: a learning mode for CrowdSec, the zsh and Starship shell, passkeys and Web Push.

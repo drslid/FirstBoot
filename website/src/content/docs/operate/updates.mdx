@@ -1,0 +1,150 @@
+---
+title: "Updates"
+description: "Update FirstBoot's components with a health check and an automatic rollback, understand apps versus components, and learn what the update policies do in 0.1.0."
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+import { Image } from 'astro:assets';
+import updates from '../../../assets/screens/system-updates-desktop-night.png';
+import updatesPhone from '../../../assets/screens/system-updates-phone-night.png';
+
+Two things get updated on your server, and they use different commands:
+
+| | What | Command |
+|---|---|---|
+| **Components** | FirstBoot itself, and the software it installed: nginx, CrowdSec, Blocky, the container engine, restic. | `firstboot update ...` |
+| **Apps** | The containers you deployed. | `firstboot app update <name>` |
+| **The operating system** | Security fixes of Ubuntu or Debian. | Automatic, see below. |
+
+## Operating system security updates
+
+Step 02 of the installer turns on `unattended-upgrades` with **security updates only**, and no automatic reboot. They install by themselves. Some updates ask for a reboot (a new kernel, for example). When one is waiting, `firstboot update check` says so, and `firstboot check` reports it. Reboot when you can: `sudo reboot`. Everything FirstBoot installed comes back by itself at boot.
+
+## Components
+
+```bash
+firstboot update check                  # which components have a newer version
+firstboot update apply                  # update every one that has an update
+firstboot update apply nginx            # update one
+firstboot update rollback nginx         # go back to the version before the last update
+firstboot update policy                 # show the policy of every component
+firstboot update policy blocky auto     # set one
+```
+
+`check` prints one line per component. This one has a made-up update waiting:
+
+```text
+[ OK ] FirstBoot (CLI, panel, MCP server)              0.1.0 · up to date · policy notify
+[WARN] nginx (proxy)                                   1.24.0-1 → 1.24.0-2 · policy notify
+[ OK ] Blocky (ad blocking)                            0.38.0 · up to date · policy notify
+[WARN] Operating system (security updates)             current → 7 security updates · policy notify
+Apps update one by one: firstboot app update <name>
+
+Next: `firstboot update apply`
+```
+
+It exits with code 1 while an update waits. A component that is not installed shows `[SKIP]`.
+
+<div class="screenshot"><Image src={updates} alt="The Updates tab: each component with its installed and available version, Update and Roll back buttons, the operating system's updates, and a history. Demo data." widths={[640, 960, 1440]} sizes="(min-width: 50rem) 50rem, 100vw" /></div>
+
+### The components
+
+| Component | What it is | Updated through | Health check after an update |
+|---|---|---|---|
+| `firstboot` | The command line, the panel and the MCP server. | A signed release. **Not built yet** in 0.1.0. | |
+| `kiri-lite` | The container engine. | apt | The `kiri` service is running. |
+| `nginx` | The web proxy. | apt | `nginx -t` passes, and the `nginx` service is running. |
+| `blocky` | Ad blocking. | A signed release. **Not built yet** in 0.1.0. | |
+| `crowdsec` | The defence engine. | apt | The `crowdsec` service is running. |
+| `crowdsec-firewall-bouncer` | Applies bans in the firewall. | apt | The bouncer service is running. |
+| `restic` | Backups. | apt | None needed: it is not a service. |
+| `rclone` | Google Drive backups, if you use them. | apt | None needed. |
+| `os` | Operating system security updates. | `unattended-upgrades` (automatic) | |
+
+`firstboot`, `kiri-lite`, `nginx`, `crowdsec` and the bouncer are **critical**: they are never updated without you. A component with a "not built yet" source answers *verified downloads are not available yet: nothing was changed* and exits with code 1. It never pretends.
+
+### What an update does
+
+For one component, `firstboot update apply <name>` does this, and tells you each step:
+
+<Steps>
+
+1. **Asks you to confirm** (add `--yes` to skip the question): *Each one is backed up first and rolled back if it fails.*
+2. **Saves its settings.** A compressed copy of its configuration folders (for nginx, `/etc/nginx`; for CrowdSec, `/etc/crowdsec`; for Blocky, `/etc/blocky` and `/etc/firstboot/blocky`) goes to `/var/lib/firstboot/component-backups/<component>/`.
+3. **Updates the package** with apt, to the newer version only.
+4. **Restarts its services**, and runs its checks (`nginx -t` for nginx).
+5. **Waits up to 15 seconds** for the services to be running.
+6. **If it is healthy**, records the update in the history (`/var/lib/firstboot/update-history.json`): *updated, healthy*.
+7. **If not, rolls back by itself.** It installs the version you had before, together with the packages built from the same source (nginx and nginx-common must move together), restarts the services and checks again. It tells you whether the old version runs again, and records the failure.
+
+</Steps>
+
+When an update fails, **the other updates in the same run are not started**: fix this one first. Components are updated one at a time, never two at once.
+
+### Roll back by hand
+
+```bash
+sudo firstboot update rollback nginx
+```
+
+It goes back to the version before the last successful update, asks first, restarts the services and checks them. It works for components that apt installed. It refuses for a component that has no recorded update.
+
+## Policies
+
+Every component has a policy:
+
+| Policy | Meaning |
+|---|---|
+| `notify` (the default) | You are told that an update waits. You decide. |
+| `auto` | For non-critical components only. **Critical components refuse it**: *it is never updated without you*. |
+| `pin` | The component is never updated by `firstboot update apply` without a name. |
+
+<Aside type="caution" title="What the policies do in 0.1.0">
+The policy is a setting that `firstboot update apply` respects: a `pin`ned component is skipped when you run it with no name. **Nothing runs updates on a schedule yet**, so `auto` does not update anything by itself, and `notify` does not send you an alert. Look at `firstboot update check` from time to time, or see the "updates waiting" line on the panel's Home screen. Only the operating system's security updates are automatic.
+</Aside>
+
+## Updates are paused during a lockdown
+
+While [a lockdown](/FirstBoot/operate/incidents/#lockdown-close-everything-now) is on, `firstboot update apply` refuses (*updates are paused while the server is locked down*), and so do deploys. `firstboot unlock` resumes them.
+
+## Updating FirstBoot itself
+
+`firstboot update apply firstboot` cannot download and install a new release in 0.1.0: it says so and changes nothing. The way that works today is to run the installer again with the version you want:
+
+```bash
+curl -fsSL https://github.com/drslid/FirstBoot/releases/latest/download/install.sh | sh
+```
+
+It checks the download against its checksum, replaces the programs in `/usr/local/bin`, then runs `firstboot setup`, which skips every step that is done and restarts the panel and the MCP server if their programs changed. Read the release notes first and take a backup. This route has not been tested as an upgrade path.
+
+## Apps
+
+Apps update one by one. FirstBoot starts the new version, waits for its health check and, if it fails, goes back by itself:
+
+```bash
+firstboot app update shop        # pull a newer image and switch
+firstboot app rollback shop      # go back to the version before
+firstboot app follow shop        # deploy each new image of a tag after a health check
+```
+
+See [Update and roll back](/FirstBoot/guides/update-rollback/) for the details.
+
+## In the panel
+
+**System**, **Updates** lists the components with their versions, **Check now**, **Update** and **Roll back** for each, the waiting operating system updates and a history. The panel can update a named component. It cannot update FirstBoot itself, and it cannot change a policy: `firstboot update policy` is for the command line.
+
+<div class="phones">
+  <div class="screenshot"><Image src={updatesPhone} alt="The Updates tab on a phone" widths={[390, 780]} sizes="15rem" /></div>
+</div>
+
+## If something goes wrong
+
+| What you see | What to do |
+|---|---|
+| `<name> failed to update: rolling back` | Read the reason on the line. The previous version runs again if it says so. Check `systemctl status <service>`. |
+| `<name> did not come back after the rollback` | The old version does not run either. Look at the service's journal (`firstboot logs nginx`) and `firstboot doctor`. |
+| `there is no component named ...` | The line lists the names you can use. |
+| `<name> has no recorded update` | Nothing to roll back to. |
+| `lockdown is on` | `firstboot unlock` first, if it is safe. |
+
+Next: [Alerts](/FirstBoot/operate/alerts/).

@@ -1,0 +1,149 @@
+---
+title: "Profiles and memory"
+description: "The lite, standard and full profiles, how the installer picks one, what each sets, the measured memory budget of a 1 GB server with ADR 0001 and 0002 numbers and their limits, and how to read firstboot doctor --memory."
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Memory is a requirement in FirstBoot, not a nice-to-have. A 1 GB VPS has to hold CrowdSec, nginx, a DNS filter, the panel and your apps. A profile is the set of memory limits and sizes the installer uses for the machine it finds.
+
+## The three profiles
+
+| Profile | Machine | Chosen when the RAM reported by the kernel is |
+|---|---|---|
+| `lite` | about 1 GB | from 900,000 kB (the minimum) up to 1,800,000 kB |
+| `standard` | 2 GB | from 1,800,000 kB up to 3,500,000 kB |
+| `full` | 4 GB and more | 3,500,000 kB and above |
+
+A "1 GB" VPS reports about 950 MB, so the minimum is set below 1 GB. Below it, the preflight step refuses with "1 GB is the minimum". It also refuses with less than 10 GB of free disk, and warns below 20 GB.
+
+## How the profile is chosen
+
+1. Step 00 reads the memory and picks the profile from the table above.
+2. You may ask for a smaller profile than the memory allows (the answer `profile` in the answers file). A larger one is refused.
+3. The result is recorded in `/var/lib/firstboot/facts.json`, and every later step reads it from there.
+4. `firstboot profile show` lists the three profiles and warns when the machine suits another one. `firstboot profile set <profile>` shows what would be re-tuned, asks first, refuses a profile that is too big for the memory (unless `--force`) and saves the choice in `/etc/firstboot/profile.json`.
+
+<Aside type="caution" title="Known limitation of profile set">
+`firstboot profile` and `firstboot doctor --memory` read `/etc/firstboot/profile.json`, or the answers file, and fall back to `standard`. The installer's steps read `/var/lib/firstboot/facts.json`. On a server installed by `firstboot setup`, the commands can therefore show `standard` for a `lite` machine until `profile set` has been run once, and a `profile set` is not yet picked up by the steps. Check the profile in `facts.json` if the budgets in `doctor --memory` look wrong.
+</Aside>
+
+## What each profile sets
+
+These are the values in the code today.
+
+| Setting | `lite` | `standard` | `full` |
+|---|---:|---:|---:|
+| CrowdSec engine: `GOMEMLIMIT` | 80 MiB | 160 MiB | 256 MiB |
+| CrowdSec engine: `MemoryHigh` / `MemoryMax` | 192M / 256M | 256M / 384M | 384M / 512M |
+| CrowdSec bouncer: `GOMEMLIMIT` / `MemoryMax` | 32 MiB / 64M | 48 MiB / 96M | 64 MiB / 128M |
+| CrowdSec database flush (`max_age`, `max_items`) | 3d, 2000 | 7d, 5000 | 14d, 10000 |
+| CrowdSec collection `http-cve` | left out | installed | installed |
+| Free memory needed before installing CrowdSec | 300 MB | 450 MB | 700 MB |
+| Engine and bouncer idle, above which the VPS is "too small" | 230 MB | 300 MB | 450 MB |
+| Blocky: `MemoryHigh` / `MemoryMax` | 90M / 120M | 130M / 150M | 230M / 256M |
+| Blocky: `GOMEMLIMIT`, `GOGC` | 80 MiB, 50 | 120 MiB, 75 | 200 MiB, 100 |
+| Blocky: DNS cache items | 10,000 | 50,000 | 200,000 |
+| Blocky: default block lists | OISD small | OISD big | OISD big, HaGeZi Pro |
+| nginx workers | 1 | 2 | 2 |
+| nginx: `MemoryHigh` / `MemoryMax` | 96M / 128M | 150M / 200M | 256M / 384M |
+| Panel: `MemoryMax` | 64M | 96M | 128M |
+| MCP server: `MemoryMax` | 48M | 64M | 96M |
+| Backup job: `MemoryMax` | 384M | 512M | 1G |
+
+`MemoryMax=128M` on the CrowdSec engine kills it at start (ADR 0003), so `lite` never goes below 256M. If CrowdSec does not fit, the step stops and asks for a bigger VPS. It does not replace CrowdSec with a weaker engine.
+
+## The measured budget
+
+The numbers below come from [ADR 0001](https://github.com/drslid/FirstBoot/blob/main/docs/adr/0001-crowdsec-on-1gb.md) (CrowdSec on a 1 GB machine) and [ADR 0002](https://github.com/drslid/FirstBoot/blob/main/docs/adr/0002-nginx-with-acme.md) (nginx).
+
+<Aside type="caution" title="Where these numbers come from">
+Both ADRs measured one shared Docker host: Linux 5.15.0-1089-azure, 8 vCPU, 32 GB of RAM, Docker 24.0.2 with `userns-remap`, cgroup v1, a load average of 15 to 17 on 8 cores. The container had a 1 GB limit, but the kernel, Go and glibc saw the host's 8 CPUs and 32 GB. Identical runs differed by about ±8 MB for CrowdSec and by up to 40 to 50 % in nginx throughput. Treat differences under 15 MB as noise. Ratios and ordering are reliable; absolute values are not. The scan was synthetic (5,000 SSH lines and 5,000 nginx probing lines from documentation addresses), and the runs lasted minutes, not days. The real operating system, FirstBoot's own processes and Kiri were not in the container: their cost is an estimate.
+</Aside>
+
+### CrowdSec 1.8.2 is not an 18 MB process
+
+ADR 0001 measured the engine with the packaged collections, plus a journald source:
+
+| Configuration | Idle (private memory) | After both scan bursts | Peak resident |
+|---|---:|---:|---:|
+| Default | 127 MB | 248 MB | 284 MB |
+| `GOMEMLIMIT=64MiB` only | 123 MB | 183 MB | 226 MB |
+| `MALLOC_ARENA_MAX=1` only | 70 MB | 198 MB | 259 MB |
+| Tuned set (both, plus the settings below) | 68 MB | 125 MB | 175 MB |
+
+The packaged defaults idle at 115 to 125 MB private memory (130 to 190 MB PSS, depending on the page cache). The bouncer takes 11 to 12 MB without the community list and 23 to 25 MB with it (about 15,000 addresses). The two caps work on different memory: `GOMEMLIMIT` limits the Go heap, `MALLOC_ARENA_MAX` limits glibc's arenas, which was the largest single gain (35 to 45 MB). Together they cut the peak by 110 MB.
+
+### nginx against Caddy
+
+Measured in ADR 0002, in PSS (RSS in brackets):
+
+| Moment | nginx, 1 worker | nginx, 2 workers | Caddy |
+|---|---:|---:|---:|
+| Idle, 30 s after start | 10.1 MB (14.7) | 11.7 MB (20.1) | 43.9 MB (46.9) |
+| After 10,000 static and 10,000 proxied requests | 14.0 MB (22.3) | 18.0 MB (33.2) | 69.0 MB (72.2) |
+| After all runs, 400 connections included | 28.1 MB (35.8) | 30.9 MB (46.0) | 74.2 MB (77.5) |
+
+That is why `lite` runs one worker and the reverse proxy is nginx, with the certificate work done by FirstBoot.
+
+### The 1 GB budget
+
+ADR 0001's budget for a real 1 GB machine, with the measured numbers and an estimate for what the container did not hold:
+
+| Piece | Idle | Worst measured |
+|---|---:|---:|
+| CrowdSec engine, tuned | 92 MB | 175 MB |
+| Bouncer, tuned, 15,000 addresses | 13 MB | 25 MB |
+| nginx.org, 1 worker | 10 MB | 28 MB |
+| DNS filter, 80,000 names | 12 MB | 36 MB |
+| A 60 MB Rust stand-in | 62 MB | 62 MB |
+| Two small apps (50 MB each) | 100 MB | 100 MB |
+| systemd, journald and others in the container | 17 MB | 17 MB |
+| **Measured total** | **306 MB** | **443 MB** |
+| Real OS and kernel, FirstBoot panel, Kiri (an estimate of 200 to 300 MB, not measured) | 250 MB | 250 MB |
+| **Estimated total of about 1,000 MB usable** | **about 560 MB** | **about 690 MB** |
+
+The ADR budgets the engine and the bouncer together at **100 MB idle and 200 MB at the peak of a scan** on `lite`. Applications of 150 MB or more each would not leave room for the scan peak. Memory over days (the decisions database, hub updates) was not measured.
+
+<Aside type="note" title="Where the code differs from the measured configuration">
+ADR 0001 recommends `GOMEMLIMIT=64MiB`, `MALLOC_ARENA_MAX=1` on both services, a 16 MiB limit on the bouncer, and `http-cve` on every profile. The installer today sets an 80 MiB limit, no `MALLOC_ARENA_MAX`, a 32 MiB limit on the bouncer, and leaves `http-cve` out of `lite`. The code's idle ceiling (230 MB) and the budget `doctor --memory` uses for CrowdSec on `lite` (80 MiB) are also not the ADR's 100 MB. The measured configuration is the target; the table above is what ships. See [Decisions and measurements](/FirstBoot/project/decisions/).
+</Aside>
+
+## Tuning keys
+
+| What | How |
+|---|---|
+| Ask for a smaller profile at install | `"profile": "lite"` in the answers file (`--answers`) |
+| Keep every package the OS came with | `firstboot setup --no-slim`, or `FIRSTBOOT_NO_SLIM=1` |
+| Change the profile later | `firstboot profile set <profile>`, then `firstboot setup` |
+| Memory limit of one app | `firstboot app deploy ... --memory 512m`, or `x-firstboot.resources.memory` (256m by default) |
+| Deploy although memory looks short | `--ignore-memory` (refused otherwise when the app's limits plus 100 MiB exceed what is available) |
+
+CrowdSec's own files, written by step 08, are `/etc/crowdsec/config.yaml.local` (one routine per stage, `use_wal`, `flush`, Prometheus off), `/etc/crowdsec/acquis.d/firstboot.yaml`, and two systemd drop-ins named `10-firstboot.conf` for the engine and the bouncer. Do not edit them: step 08 rewrites them. Prometheus is off, so `cscli metrics` does not work; the panel and `firstboot` read the local API instead.
+
+## Reading `firstboot doctor --memory`
+
+`firstboot doctor --memory` sums the proportional set size (PSS, from `/proc/<pid>/smaps_rollup`) of the processes of each component and compares it with a budget for the profile. Run it as root to see every process.
+
+```text
+[SKIP] Panel and MCP server                            not running
+[ OK ] Reverse proxy (nginx)                           11 MiB in 2 processes · budget 12 MiB
+[WARN] Defence (CrowdSec)                              92 MiB in 2 processes · over its 80 MiB budget for `lite`: see firstboot profile show
+[ OK ] FirstBoot's components together                 214 MiB · 410 MiB available on the machine · profile lite
+```
+
+The lines above only show the format; the values are examples. The budgets, in MiB for `lite`, `standard` and `full`:
+
+| Component | Matches | `lite` | `standard` | `full` |
+|---|---|---:|---:|---:|
+| Panel and MCP server | `firstboot-serve*` | 20 | 20 | 20 |
+| Privileged helper | `firstboot-helpe*` | 8 | 8 | 8 |
+| Container engine | `kiri`, `dockerd`, `containerd` | 30 | 60 | 120 |
+| Reverse proxy | `nginx` | 12 | 12 | 16 |
+| DNS filter | `blocky` | 30 | 60 | 80 |
+| Defence (engine and bouncer) | `crowdsec*` | 80 | 150 | 200 |
+| Backup job | `restic`, `rclone` | 300 | 300 | 300 |
+
+A component over its budget is a warning and the exit code is 1. With `--json`, each line has `kind: "memory"` with `id`, `processes`, `pss_kb`, `budget_mb` and `over`, followed by one `memory_total` line. If Docker is the fallback engine, its line says so: Kiri uses far less.
+
+For apps, `firstboot app list` shows each app's memory limit, and `firstboot check` has a `memory-budget` check ("There is memory left") and a `containers-limits` check.

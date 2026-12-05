@@ -24,7 +24,7 @@ scripts/sandbox up ubuntu-24
 scripts/sandbox install ubuntu-24
 ```
 
-See [docs/TRY.md](docs/TRY.md).
+See [Try it on your computer](https://drslid.github.io/FirstBoot/getting-started/try-it/).
 
 ## Rules
 

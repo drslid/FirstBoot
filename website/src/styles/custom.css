@@ -1,0 +1,89 @@
+/* FirstBoot documentation theme: the panel's palette (phosphor mint on a green-tinted near-black), Geist and Geist Mono.
+   Source of truth: docs/assets and the brand direction in the repository. */
+
+@font-face { font-family: "Geist"; src: url("/FirstBoot/fonts/Geist-Regular.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "Geist"; src: url("/FirstBoot/fonts/Geist-Medium.woff2") format("woff2"); font-weight: 500; font-display: swap; }
+@font-face { font-family: "Geist"; src: url("/FirstBoot/fonts/Geist-SemiBold.woff2") format("woff2"); font-weight: 600 700; font-display: swap; }
+@font-face { font-family: "Geist Mono"; src: url("/FirstBoot/fonts/GeistMono-Regular.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "Geist Mono"; src: url("/FirstBoot/fonts/GeistMono-Medium.woff2") format("woff2"); font-weight: 500 700; font-display: swap; }
+
+:root {
+  --sl-font: "Geist", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --sl-font-mono: "Geist Mono", ui-monospace, "JetBrains Mono", "Cascadia Code", Menlo, Consolas, monospace;
+  --sl-content-width: 50rem;
+  --sl-text-h1: 2.5rem;
+  --sl-text-h2: 1.65rem;
+  --sl-text-h3: 1.25rem;
+}
+
+/* Night (default) */
+:root,
+:root[data-theme="dark"] {
+  --sl-color-accent-low: #12261c;
+  --sl-color-accent: #4fe3a1;
+  --sl-color-accent-high: #a9f5d3;
+  --sl-color-white: #e7f0ea;
+  --sl-color-gray-1: #d3dfd8;
+  --sl-color-gray-2: #a9bbb0;
+  --sl-color-gray-3: #8fa398;
+  --sl-color-gray-4: #4a5c52;
+  --sl-color-gray-5: #22312a;
+  --sl-color-gray-6: #101814;
+  --sl-color-gray-7: #0c1310;
+  --sl-color-black: #0a100d;
+  --sl-color-text-accent: #4fe3a1;
+  --sl-color-bg-nav: #0a100d;
+  --sl-color-bg-sidebar: #0a100d;
+  --sl-color-hairline: #22312a;
+  --sl-color-hairline-light: #1a2621;
+  --sl-color-hairline-shade: #0a100d;
+}
+
+/* Day */
+:root[data-theme="light"] {
+  --sl-color-accent-low: #e3f4ea;
+  --sl-color-accent: #097a49;
+  --sl-color-accent-high: #064d2f;
+  --sl-color-white: #0f1713;
+  --sl-color-gray-1: #1f2b25;
+  --sl-color-gray-2: #3e4d44;
+  --sl-color-gray-3: #56675d;
+  --sl-color-gray-4: #7a8d82;
+  --sl-color-gray-5: #d9e2dc;
+  --sl-color-gray-6: #eef3f0;
+  --sl-color-gray-7: #f4f7f5;
+  --sl-color-black: #ffffff;
+  --sl-color-text-accent: #097a49;
+  --sl-color-bg-nav: #ffffff;
+  --sl-color-bg-sidebar: #f4f7f5;
+  --sl-color-hairline: #d9e2dc;
+  --sl-color-hairline-light: #e6ece8;
+  --sl-color-hairline-shade: #eef3f0;
+}
+
+html { letter-spacing: 0; }
+.site-title { font-family: var(--sl-font-mono); font-weight: 600; letter-spacing: -0.01em; }
+.site-title img { width: 1.75rem; height: 1.75rem; }
+
+/* The boot line, the product's signature: used in code blocks of kind `text` that start with a tag */
+.sl-markdown-content code { font-feature-settings: "liga" 0, "calt" 0; }
+.expressive-code { --ec-brdRad: 10px; }
+
+/* Landing page */
+.hero { padding-block: clamp(2.5rem, 8vw, 5rem) clamp(1.5rem, 4vw, 2.5rem); }
+.hero h1 { font-family: var(--sl-font-mono); font-weight: 600; letter-spacing: -0.02em; }
+.hero .tagline { color: var(--sl-color-gray-2); }
+.hero img { filter: none; }
+
+.install-line { max-width: 52rem; margin-inline: auto; }
+
+.card-grid .card { border-radius: 12px; border-color: var(--sl-color-hairline); }
+.sl-markdown-content .card-grid { margin-block: 1.5rem; }
+
+.screenshot { border: 1px solid var(--sl-color-hairline); border-radius: 12px; overflow: hidden; margin-block: 1.25rem; }
+.screenshot img { display: block; width: 100%; height: auto; margin: 0; }
+.phones { display: flex; flex-wrap: wrap; gap: 1rem; justify-content: center; }
+.phones .screenshot { flex: 0 1 15rem; }
+
+.sl-markdown-content table { font-size: var(--sl-text-sm); }
+.sl-markdown-content :not(pre) > code { font-size: 0.875em; }

@@ -1,0 +1,320 @@
+---
+title: "Install on a VPS"
+description: "Requirements, the install command, the answers file, what to do when the installer stops, and how to fix the common refusals."
+---
+
+import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
+
+You run one command as root on a fresh server. It takes about twenty minutes, plus the pauses where it waits for you. Read this page once before you start: the installer does not ask questions in the terminal, so it helps to know what it will need.
+
+## Requirements
+
+| What | Needed |
+|---|---|
+| Server type | A **KVM** (full virtual machine) VPS. OpenVZ and LXC containers are refused: WireGuard and the container engine do not work in them. Bare metal is refused too. |
+| Operating system | Ubuntu 22.04 or later, or Debian 12 or later, with systemd as the init system. |
+| Processor | x86-64 or arm64. |
+| Memory | At least 1 GB (the installer refuses less than about 900 MB). 2 GB is comfortable. See the profiles below. |
+| Disk | 10 GB free is the minimum. Below 20 GB you get a warning. |
+| Network | A public **IPv4** address, and outbound HTTPS. IPv6 is optional. |
+| Access | `root`, or a user with passwordless `sudo`. |
+| Ports | Nothing else may use ports 80 and 443 (nginx needs them), nor port 53 on `127.0.0.1` (Blocky needs it). |
+| Other software | No container engine (Docker or Podman) that FirstBoot did not install. See [troubleshooting](#when-the-installer-refuses). |
+
+FirstBoot picks a profile from the memory it finds. You can ask for a smaller one with the `profile` answer, never a bigger one.
+
+| Profile | Memory it suits | What changes |
+|---|---|---|
+| `lite` | 1 GB up to about 1.8 GB | CrowdSec and Blocky tuned to the minimum, one small block list, the most aggressive slimming of the system. Needs about 300 MB free for CrowdSec to install. |
+| `standard` | 1.8 GB up to about 3.5 GB | Balanced. About 450 MB free for CrowdSec. |
+| `full` | 3.5 GB and more | The larger block lists. About 700 MB free for CrowdSec. |
+
+CrowdSec runs on every profile. If the free memory is too low it stops and asks for a bigger server: it never swaps in a weaker engine. See [Profiles and memory](/FirstBoot/reference/profiles-and-memory/).
+
+## What to have at hand
+
+- **An SSH public key.** The installer will not close password login without a key that works. Either the admin user already has a key (most providers set one up for you), or you give a key or a GitHub user name in the answers file.
+- **A second terminal window.** Twice during the install FirstBoot asks you to open a new SSH session to prove that it did not lock you out.
+- **The WireGuard app** on your phone, to scan the first QR code.
+- **A domain name** (optional). You can add one later. If you have none, a free [deSEC](https://desec.io) name or a test name on `sslip.io` work. See [Domains and certificates](/FirstBoot/operate/domains-and-certificates/).
+- **A place for backups** (optional): an SFTP server, a Cloudflare R2 bucket or a Google Drive. You can add it later.
+- **The ntfy app** on your phone (optional) for alerts.
+
+Nothing else is needed. In particular, you do not need to open ports at your provider except SSH, 80, 443 and UDP 51820 if your provider has its own firewall.
+
+## Run the installer
+
+Open a terminal multiplexer first, so that a dropped connection does not stop the installation:
+
+```bash
+tmux new -A -s firstboot
+```
+
+Then run the installer. Be root, or a user with passwordless `sudo` (the script calls `sudo` itself when it needs it):
+
+<Tabs>
+  <TabItem label="Latest release">
+
+```bash
+curl -fsSL https://github.com/drslid/FirstBoot/releases/latest/download/install.sh | sh
+```
+
+  </TabItem>
+  <TabItem label="A pinned version">
+
+```bash
+curl -fsSL https://github.com/drslid/FirstBoot/releases/latest/download/install.sh | FIRSTBOOT_VERSION=0.1.0 sh
+```
+
+  </TabItem>
+  <TabItem label="Read it first">
+
+```bash
+curl -fsSLO https://github.com/drslid/FirstBoot/releases/latest/download/install.sh
+less install.sh
+sh install.sh
+```
+
+  </TabItem>
+</Tabs>
+
+`install.sh` is a short script. It:
+
+1. checks that this is Linux with systemd, on x86-64 or arm64, and that you are root or have passwordless `sudo`;
+2. downloads the release archive and the `SHA256SUMS` file, and **stops if the checksum does not match**;
+3. installs `firstboot` and its companions to `/usr/local/bin`;
+4. starts `firstboot setup`.
+
+It understands three variables: `FIRSTBOOT_VERSION` (a release such as `0.1.0`; the default is the latest), `FIRSTBOOT_NO_SETUP=1` (install the programs and stop; run `firstboot setup` yourself) and `FIRSTBOOT_RELEASE_URL` (another place to download from, used by the test sandbox). Anything you put after `sh -s --` goes to `firstboot setup`:
+
+```bash
+curl -fsSL https://github.com/drslid/FirstBoot/releases/latest/download/install.sh | sh -s -- --answers /root/answers.json
+```
+
+<Aside type="tip">
+Run `firstboot setup` from a plain SSH terminal without tmux, and step 01 stops with exit code 3 and tells you to start `tmux` first. It protects you from a dropped connection in the middle of the SSH and firewall steps.
+</Aside>
+
+## How the installer talks to you
+
+FirstBoot 0.1.0 does **not** show prompts in the terminal. It works from three sources, in this order:
+
+1. what you gave it in an **answers file** (`--answers`);
+2. what it finds on the machine: the provider's user, the SSH keys already there, your IP address from the SSH session, the memory, the public address;
+3. a safe default.
+
+When it needs something from you that it cannot find, it stops and says what to do. It also stops when it waits for something that only you can do (scan a QR code, create DNS records, sign in to the panel). Those stops use **exit code 3**: do what it says, then run `firstboot setup` again. It resumes where it stopped and skips everything already done.
+
+```text
+> firstboot 0.1.0
+
+[ OK ] 00 Preflight                                    Ubuntu 24.04.1 LTS, 1969 MB, standard profile, you are 203.0.113.7
+[ OK ] 01 Session safety                               inside tmux
+...
+[WARN] 09 WireGuard                                    waiting for the first handshake from `phone`: open the WireGuard app, scan the QR code and switch the tunnel on, then run `firstboot setup` again (UDP port 51820 must be open)
+```
+
+The lines above are an example with made-up values. The real text of each stop is in [The installer, step by step](/FirstBoot/getting-started/installer-steps/).
+
+### What the installer needs to know
+
+Everything here is optional unless the last column says otherwise. The key is the name you use in the answers file.
+
+| Question | Why it matters | Answer key | If you do not answer |
+|---|---|---|---|
+| Which account will administer the server? | SSH is closed to everyone else. | `admin_user` | The user who ran `sudo`, or the provider's user (`ubuntu`, `debian`, `admin`, `ec2-user`, `cloud-user`, `azureuser`, `opc`) if it has sudo and a key. Otherwise a new user called `admin`. |
+| Which SSH public key may log in? | Password login is closed. | `ssh_keys`, or `github_user` | Keys already in the admin user's `authorized_keys` are used. **With none, the installer refuses at step 03.** |
+| Which addresses must never be banned? | A typo must not ban you. | `trusted_addrs` | Only the address you connect from is exempt, for 30 days (`user_addr_expiry`). |
+| Which domain? | HTTPS names for apps, the panel and AI assistants. | `domain`, `domain_mode` | Step 13 stops with exit code 3. Set `domain_mode` to `skip` to go on without one. |
+| Which profile? | Memory use. | `profile` | Chosen from the memory. |
+| Host name and time zone? | Cosmetic, and logs. | `hostname`, `timezone` | Left as they are. |
+| Where do backups go? | Nothing is copied away without a target. | `backup_target` | Step 16 is skipped with a note. |
+| How should alerts reach you? | Nothing can reach you otherwise. | `ntfy`, `alert_email`, `heartbeat_url` | Step 17 is skipped with a note. |
+| Close public SSH, so only the VPN can reach it? | Fewer doors. | `ssh_vpn_only` | No. Public SSH stays open, hardened. |
+
+The installer lists what you skipped in `/var/lib/firstboot/skipped.json` and at the end of the receipt.
+
+## The answers file
+
+The answers file is JSON. A few keys are typed at the top level. Everything else goes under `extra`, and **every value under `extra` is a string**, including `"true"` and `"60"`.
+
+```json
+{
+  "admin_user": "ubuntu",
+  "github_user": "octocat",
+  "trusted_addrs": ["198.51.100.7"],
+  "domain": "example.com",
+  "extra": {
+    "hostname": "srv-paris-01",
+    "timezone": "Europe/Paris",
+    "device_name": "phone",
+    "backup_target": "sftp:backup@storage.example.com:/srv/firstboot",
+    "ntfy": "random"
+  }
+}
+```
+
+This is an example with made-up values. Save it as `/root/answers.json`, then `chmod 600` it: it can hold passwords and tokens. Delete it when the install is done. FirstBoot does not remember the file, so give `--answers` again each time you run `firstboot setup`.
+
+### Typed keys
+
+| Key | Type | Meaning |
+|---|---|---|
+| `admin_user` | text | The administrator's account. Lowercase letters, digits, `-` and `_`, starting with a letter. `root` is refused. |
+| `ssh_keys` | list of text | Public key lines (`ssh-ed25519 AAAA... label`). Keys with options such as `command=` or `from=` are refused. At most 100. |
+| `github_user` | text | Fetch the keys from `https://github.com/<user>.keys`. |
+| `trusted_addrs` | list of text | Addresses or networks that are never banned. Nothing wider than a /16 (IPv4) or /48 (IPv6). |
+| `domain` | text | Your domain. A name ending in `.sslip.io` selects the test mode, one ending in `.dedyn.io` (or with `desec_token` given) selects deSEC, anything else is your own domain. |
+| `profile` | `lite`, `standard`, `full` | A smaller profile than the memory allows. |
+
+### Keys under `extra`, in the order of the steps
+
+| Key | Step | Values and default |
+|---|---|---|
+| `unguarded_session` | 01 | `true` goes on from a plain SSH terminal without tmux. |
+| `hostname` | 02 | A host name. |
+| `timezone` | 02 | A name from `timedatectl list-timezones`, such as `Europe/Paris`. |
+| `no_slim` | 02 | `true` keeps every package the OS came with (same as `--no-slim` or `FIRSTBOOT_NO_SLIM=1`). |
+| `ssh_allow_users` | 04 | More users allowed to log in, comma separated. The admin user is always allowed. |
+| `ssh_confirm` | 04, 05 | `unattended` skips the second-login proof. Only for a run nobody watches. |
+| `confirm_wait_secs` | 04, 05 | How long to wait for the second login. Default 240. |
+| `firewall_web`, `firewall_http3`, `wireguard_port` | 05 | Open ports 80 and 443, UDP 443, or a UDP port early. The proxy and WireGuard steps open theirs anyway. |
+| `vpn_subnet` | 07, 09 | The private network. Default `10.44.0.0/24` (between /16 and /29). |
+| `user_addr_expiry` | 07 | How long your own address stays exempt: `30d` (default), `none` or `until_vpn`. |
+| `device_name` | 09 | Name of the first device. Default `phone`. |
+| `vpn_port` | 09 | The WireGuard UDP port. Default 51820. |
+| `vpn_endpoint` | 09 | The address devices connect to, when the public address cannot be found. |
+| `vpn_wait_seconds` | 09 | How long to wait for the first handshake before stopping. Default 0. |
+| `blocky_lists` | 10 | Block lists, comma separated: `oisd-small`, `oisd-big`, `hagezi-pro`, `stevenblack`. Default by profile: `lite` small, `standard` big, `full` big plus `hagezi-pro`. |
+| `dns_upstreams` | 10 | Upstream resolvers, comma separated. Default: `tcp-tls:dns.quad9.net` and `tcp-tls:one.one.one.one`. |
+| `runtime` | 11 | `kiri` (default) or `docker-ce`. |
+| `docker_classic_storage` | 11 | `true` when the root file system is an overlay (a container). |
+| `http3` | 12 | `true` enables HTTP/3. Needs nginx 1.25 or later with the QUIC module. |
+| `domain_mode` | 13 | `own`, `desec`, `sslip` or `skip`. |
+| `desec_token` | 13 | Your deSEC token. It is used once and not stored. |
+| `public_ip`, `public_ipv6` | 13 | The server's public address, when it cannot be found. |
+| `dns_wait_seconds` | 13 | How long to wait for DNS records before stopping. Default 0. |
+| `email` | 13, 14 | A contact address for the certificate authority. |
+| `owner_wait_seconds` | 14 | How long to wait for the first panel sign-in before stopping. Default 0. |
+| `mcp_remote` | 14 | `on` switches the public MCP endpoint on from the start. Default: off. |
+| `mcp_public` | 14 | `off` skips the public MCP name. |
+| `mcp_allow_any` | 14 | `true` drops the check against the assistants' address lists. |
+| `backup_target` | 16 | One or more targets (comma, space or new line): `sftp:user@host:/path`, `s3:https://ACCOUNT.r2.cloudflarestorage.com/bucket`, `rclone:remote:path` or an absolute folder. |
+| `backup_s3_key_id`, `backup_s3_secret` | 16 | The access key for an S3 or R2 target. |
+| `ntfy` | 17 | `random` makes a hard-to-guess topic. Or give `ntfy_topic`, and `ntfy_server` (default `https://ntfy.sh`). |
+| `alert_email` | 17 | An address. Add `smtp_host`, `smtp_port` (587), `smtp_user`, `smtp_password`, `smtp_from` and `smtp_tls` (`starttls`, `tls` or `off`) for the mail relay. |
+| `alert_quiet` | 17 | Quiet hours such as `22:00-08:00`, or `off`. |
+| `heartbeat_url` | 17 | An `https` address pinged every 5 minutes, such as one from healthchecks.io. |
+| `ssh_vpn_only` | 19 | `true` closes public SSH at the end. |
+| `ssh_vpn_wait_seconds` | 19 | How long to wait for a fresh handshake before stopping. Default 0. |
+| `recovery_include_secrets` | 20 | `true` writes the backup key and the ntfy topic into the recovery sheet. |
+
+Values that mean yes are `true`, `yes`, `on` and `1`.
+
+### An unattended install
+
+Without a person at the terminal, give these answers in advance, or the run stops with exit code 3: `ssh_confirm` (the second login), and `domain` or `domain_mode` (the domain). Two steps always wait for a human, whatever the answers: step 09 (a device must connect to the VPN) and step 14 (the owner must sign in to the panel). Both stop with exit code 3. Do what they say, then run the same command again.
+
+```bash
+curl -fsSL https://github.com/drslid/FirstBoot/releases/latest/download/install.sh | sh -s -- --answers /root/answers.json
+```
+
+<Aside type="caution">
+`ssh_confirm: unattended` removes the proof that you can still log in after the SSH and firewall changes. FirstBoot still checks the effective settings, but nobody proves a second login. Use it only when you tested the key beforehand.
+</Aside>
+
+## Resuming, and a dry run
+
+```bash
+firstboot setup                    # run, or resume where it stopped
+firstboot setup --dry-run          # print what would change, change nothing
+firstboot setup --only 04          # run one step
+firstboot setup --until 08         # stop after step 08
+firstboot status                   # the steps, the services and what needs you
+```
+
+`firstboot resume` is the same as `firstboot setup`. A step that is already done prints `[ OK ]` and does nothing, so running it again is always safe. With `--dry-run`, a step that is not done prints `[SKIP]` and `would apply`.
+
+## What you see at the end
+
+The last step prints a receipt. This one has made-up values:
+
+```text
+  FirstBoot is set up. Keep this:
+
+  Panel           http://10.44.0.1/  (owner: ana)
+  SSH             ssh ubuntu@203.0.113.10   or, through the VPN, ssh ubuntu@10.44.0.1
+  Devices         the QR code of each device is in /etc/firstboot/devices (root only); add one: firstboot vpn add <name>
+  Backups         none yet: firstboot backup targets add offsite sftp:user@host:/path
+  Alerts          no channel yet: firstboot alert set ntfy --random-topic
+  Recovery codes  the panel showed the owner 8 codes once, at the first sign-in; they are kept by you, not by the server
+  Recovery sheet  /root/firstboot-recovery.md (root only): the provider's console, rescue mode, the commands, where the keys are
+
+  If something goes wrong: open the provider's web console (it needs no SSH and no VPN), then:
+      firstboot undo                 put back the last file FirstBoot changed
+      firstboot ssh vpn-only --off   open public SSH again
+      firstboot lockdown             close every public entry except the VPN
+
+  Left for later: domain, backup, alerts, heartbeat, ssh-vpn (the list is in /var/lib/firstboot/skipped.json)
+
+  Next: firstboot app deploy uptime-kuma --vpn-only   (to give an app a public name, add a domain first: firstboot domain add)
+```
+
+The **recovery sheet** is `/root/firstboot-recovery.md`, readable by root only. It says how to get in through your provider's console and rescue mode, which commands bring things back, and where the keys live. It holds no secret unless you set `recovery_include_secrets`. Copy it off the server, print it or put it in a password manager, and then keep it away from the server.
+
+Two secrets are shown once and never again:
+
+- the **backup key**, when the first backup target is made (also kept in `/var/lib/firstboot/vault/backup.pass`). Without it no backup can be read;
+- the **panel's recovery codes**, at the first sign-in. See [First sign-in](/FirstBoot/getting-started/first-sign-in/).
+
+Next: [First sign-in](/FirstBoot/getting-started/first-sign-in/).
+
+## When the installer refuses
+
+FirstBoot checks the machine before it changes anything. A refusal prints `[FAIL]` and ends with **exit code 4**: a safety rule said no, and nothing was changed. Fix the cause and run `firstboot setup` again.
+
+```text
+> firstboot 0.1.0
+
+[FAIL] 00 Preflight                                    Ubuntu 20.04 is too old: 22.04 or later
+```
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Done. |
+| 1 | Something failed, or something needs attention. The step that failed has rolled itself back. |
+| 2 | You typed the command wrong, or the answers file cannot be read. |
+| 3 | **Waiting for you.** A step needs something only you can do. Do it and run `firstboot setup` again. |
+| 4 | **Refused by a safety rule.** Nothing was changed. |
+
+### Refusals and stops
+
+| What it says | Cause | What to do |
+|---|---|---|
+| `container-based VPS (openvz)` or `(lxc)` | WireGuard and the container engine do not work in a container. | Use a KVM VPS. |
+| `no virtualisation detected: this looks like bare metal` | FirstBoot is made for VPS. | Use a VPS. |
+| `running in a container (...): set FIRSTBOOT_SANDBOX=1 to test` | You are inside Docker or Podman. | Only for testing, see [Try it](/FirstBoot/getting-started/try-it/). Never on a real server. |
+| `FirstBoot needs systemd` | The system has no systemd as PID 1. Alpine, for example. | Use Ubuntu or Debian. |
+| `Ubuntu 20.04 is too old: 22.04 or later` | Old release. | Upgrade the system or reinstall. Debian needs 12 or later. |
+| `not enough memory: N MB, 1 GB is the minimum` | Too small a server. | Resize the VPS. |
+| `not enough free memory for CrowdSec` | Other software already uses the memory. | Free some, or use a 2 GB server. FirstBoot will not swap in a weaker defence. |
+| `not enough free disk: N GB, 10 GB is needed` | Too little space. | Free space or resize the disk. |
+| `no IPv4 route to the internet` or `no IPv4 access to github.com` | FirstBoot needs IPv4 (GitHub has no IPv6). | Give the server an IPv4 address and outbound HTTPS. |
+| `FirstBoot needs root: run it with sudo` | Run as a normal user. | `sudo firstboot setup`. |
+| `another FirstBoot is running` | A second installer holds the lock. | Wait for it, or stop it. |
+| `this SSH session is not protected` (exit 3) | A bare SSH terminal. | Run `tmux new -A -s firstboot` and `firstboot setup` inside it, or set `unguarded_session` to `true`. |
+| `no SSH key for <user>` | The admin user has no key and you gave none. | Add `ssh_keys` or `github_user` to the answers. |
+| `no new login of <user> was seen, so the change was undone` (exit 3) | You did not log in from a second terminal in time. FirstBoot put the SSH or firewall change back. | Run `firstboot setup` again and log in from a new terminal when it asks. |
+| `port 80 or 443 is already used by ...` | Another web server runs on this machine. | Stop it (for example `systemctl disable --now apache2`), then run again. nginx must own both ports. |
+| `port 53 is already used by ...` | Another DNS server listens on the VPN address or `127.0.0.1`. | Stop it. Blocky must own port 53 there. |
+| `A container engine (Docker or Podman) is running and FirstBoot did not install it` | FirstBoot does not replace an engine it does not own. | Remove it, or leave step 11 out. |
+| `waiting for the first handshake from phone` (exit 3) | Step 09 waits until a device connects. | Scan the QR code in the WireGuard app, switch the tunnel on, and run again. UDP port 51820 must be open at your provider's firewall too. |
+| `no domain chosen yet` (exit 3) | Step 13 needs a decision. | Set `domain`, or `domain_mode` to `skip`. |
+| `the records of <name> are not right yet` (exit 3) | The DNS records are missing or wrong. | Create the two records it printed, wait a few minutes, run again. See [Domains and certificates](/FirstBoot/operate/domains-and-certificates/). |
+| `waiting for the first sign-in to the panel` (exit 3) | Step 14 waits for the owner. | See [First sign-in](/FirstBoot/getting-started/first-sign-in/). |
+| `cannot reach the repository on <target> yet` (exit 3) | An SFTP target needs the backup key installed. | Add the public key it printed to that account's `authorized_keys`, then run again. |
+| `profile X needs more memory than this machine has` | You asked for a bigger profile. | Ask for a smaller one, or leave `profile` out. |
+
+If a step fails with exit code 1, it prints why and rolls itself back. Read the line, fix the cause and run again. To report it, run `firstboot doctor --bundle`: it writes a redacted `.tar.gz` you can read before you attach it. See [Incidents and lockdown](/FirstBoot/operate/incidents/#report-a-problem).

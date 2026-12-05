@@ -1,0 +1,174 @@
+---
+title: "First sign-in"
+description: "Reach the panel over WireGuard, use the setup token to create the owner with a password and an authenticator code, keep the recovery codes, and add your next device."
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+import { Image } from 'astro:assets';
+import login from '../../../assets/screens/login-desktop-night.png';
+import loginPhone from '../../../assets/screens/login-phone-night.png';
+import homePhone from '../../../assets/screens/home-phone-night.png';
+import home from '../../../assets/screens/home-desktop-night.png';
+import addDevice from '../../../assets/screens/network-device-add-desktop-night.png';
+
+The panel is private. It answers on the VPN address only, so you must be connected to the VPN to see it. The installer stops at step 14 (exit code 3) until the first owner has signed in. This page takes you from that stop to a working panel.
+
+The pictures on this page show the panel with **demo data**: the server name, the apps and the numbers are made up. The VPN network in your installation is `10.44.0.0/24`.
+
+## What you need
+
+- The installer has reached step 14 and printed a **setup token**.
+- A device on the VPN. Step 09 made the first one, `phone`, and printed its QR code.
+- An authenticator app on your phone (any app that makes 6-digit codes: Aegis, 2FAS, Google Authenticator, a password manager).
+
+## Connect to the VPN
+
+<Steps>
+
+1. On your phone, install the **WireGuard** app.
+2. In the app choose **Add a tunnel**, then **Scan from QR code**, and scan the code in your terminal. The QR code is shown once, by step 09.
+3. Switch the tunnel on. The installer sees the first handshake and step 09 turns green when you run `firstboot setup` again.
+
+</Steps>
+
+Missed the QR code? Run `sudo firstboot vpn qr phone` to show it again.
+
+To use a computer instead, add a device for it and import its file into the WireGuard app:
+
+```bash
+sudo firstboot vpn add "Laptop"
+sudo cat /etc/firstboot/devices/laptop.conf
+```
+
+Paste the output into a new empty tunnel in WireGuard for Windows, macOS or Linux. The file holds the device's private key: do not share it, and do not keep copies.
+
+By default a device uses a **split tunnel**: only traffic for the VPN network goes through it. The rest of your internet traffic stays as it is. Its DNS always goes through the server, which is how ad blocking works. See [Devices and ad blocking](/FirstBoot/operate/devices-and-ad-blocking/).
+
+## Open the panel
+
+With the tunnel on, open this address in a browser on that device:
+
+```text
+http://10.44.0.1/
+```
+
+It is plain `http`, which is fine here: WireGuard already encrypts everything inside the tunnel. A source outside the VPN gets `403`.
+
+<Aside type="note">
+With a verified domain, the installer also sets up `https://panel.<your domain>`. Use `http://10.44.0.1/` as the address that always works.
+</Aside>
+
+## Create the owner
+
+The first screen is **Set up this server**. It only appears while there is no owner.
+
+<div class="screenshot"><Image src={login} alt="The panel's sign-in screen: a name, a password and a six-digit code" widths={[640, 960, 1440]} sizes="(min-width: 50rem) 50rem, 100vw" /></div>
+
+<Steps>
+
+1. **Get the setup token.** It is the 64-character string the installer printed at step 14. If it scrolled away, read it on the server:
+
+   ```bash
+   sudo cat /var/lib/firstboot/panel-setup-token
+   ```
+
+   The token works once. When the owner exists, both copies of it are deleted.
+
+2. **Enter the token, a name and a password.**
+   - The name is 2 to 32 lowercase letters, digits, dashes, dots or underscores, starting with a letter.
+   - The password has at least 12 characters and must not contain the name. A passphrase works well.
+
+3. **Pair an authenticator app.** The panel shows a QR code. Scan it with the authenticator app, or type the key under it, then enter the 6 digits the app shows and press **Confirm**. A code works once.
+
+4. **Keep your recovery codes.** The panel shows **8 codes**, each of the form `abcde-fghij`. Each works once if you lose your phone. They are shown **only now**, and the server keeps only a hash of each. Save them in a password manager, or print them. Then press **I have saved them**, and **Open the panel**.
+
+</Steps>
+
+Go back to the terminal and run the installer again. It sees the owner, deletes the token, copies the panel's users to the MCP server and finishes steps 14 to 20:
+
+```bash
+sudo firstboot setup
+```
+
+If you started the installer with `owner_wait_seconds` in the answers file, it waits for you and finishes by itself.
+
+### If you lose the owner
+
+The recovery sheet (`/root/firstboot-recovery.md`) has this procedure. Stop the panel, remove its state file, and run the installer, which prints a new token and waits for a new owner:
+
+```bash
+sudo systemctl stop firstboot-panel
+sudo rm /var/lib/firstboot-panel/state.json
+sudo firstboot setup
+```
+
+This removes every panel user and their recovery codes. Apps, devices and backups are not touched.
+
+## Sign in
+
+Next time you see the plain sign-in screen: your name, your password and the 6-digit code from the app. **Use a recovery code** takes a recovery code instead of the 6 digits.
+
+<div class="phones">
+  <div class="screenshot"><Image src={loginPhone} alt="The sign-in screen on a phone" widths={[390, 780]} sizes="15rem" /></div>
+  <div class="screenshot"><Image src={homePhone} alt="The home screen on a phone: one sentence about the server, what needs attention, apps and devices" widths={[390, 780]} sizes="15rem" /></div>
+</div>
+
+- Five wrong attempts lock the account for 15 minutes, even with the right code.
+- A session ends after 8 hours without activity, or 7 days at most.
+- Anyone can have an account of their own: an owner invites them under **System**, then **Access**. See [the panel](/FirstBoot/operate/panel/#roles).
+
+## What you see first
+
+<div class="screenshot"><Image src={home} alt="The home screen of the panel: one sentence about the server, what needs attention, the apps and the devices" widths={[640, 960, 1440]} sizes="(min-width: 50rem) 50rem, 100vw" /></div>
+
+**Home** starts with one sentence about the server, such as *Everything is running: 3 apps up, last backup 2 hours ago, 2 updates waiting.* It ends with a cursor. Under it:
+
+- **What needs you.** Each line has one action next to it.
+- **Apps** and **Devices** with their state.
+- **Memory**, with what FirstBoot's own stack uses.
+
+On the left, five entries:
+
+| Entry | What it is for |
+|---|---|
+| **Home** | The state of the server in one screen. |
+| **Apps** | Deploy, update, roll back and read the logs of your apps. |
+| **Network** | VPN devices, ad blocking, and what each device looks up. |
+| **Security** | What the internet can reach, banned and trusted addresses, the security check. |
+| **System** | Updates, backups, alerts, profile, and who can use the panel. |
+
+A switch in the top bar changes between simple and advanced views. `Ctrl K` (or `Cmd K`) opens the search and command palette. [The panel](/FirstBoot/operate/panel/) tours every screen.
+
+## Add your next device
+
+You made the first device at install. Add one for each phone, laptop or tablet that should reach the panel, and one per guest.
+
+<Steps>
+
+1. In a terminal on the server, run:
+
+   ```bash
+   sudo firstboot vpn add "Laptop"
+   ```
+
+   Add `--guest 7d` for a visitor whose access ends by itself, or `--full-tunnel` to send all of the device's traffic through the VPN.
+
+2. Scan the QR code with the WireGuard app on that device, or import its `.conf` file as shown above.
+3. Check that it is connected: `sudo firstboot vpn list` shows the last handshake and the traffic of each device.
+
+</Steps>
+
+The panel has an **Add a device** form under **Network**, then **Devices**. It asks for a name, whose device it is, an ad-blocking group, whether to send only the server's traffic or everything, and whether the access ends. It shows the QR code and the file once.
+
+<div class="screenshot"><Image src={addDevice} alt="The Add a device form of the panel: name, owner, ad blocking group, traffic and guest access" widths={[640, 960, 1440]} sizes="(min-width: 50rem) 50rem, 100vw" /></div>
+
+<Aside type="caution">
+In 0.1.0, that form passes options that the `firstboot vpn add` command does not have yet (`--group` and `--owner`), so on a real server it reports an error. Use the command line for now. [The panel](/FirstBoot/operate/panel/#what-works-on-a-real-server-in-010) lists what works and what does not.
+</Aside>
+
+The VPN records which sites each device looks up. Tell the people who use your VPN: see [Devices and ad blocking](/FirstBoot/operate/devices-and-ad-blocking/#what-the-owner-can-see).
+
+## Next
+
+- [Your first app](/FirstBoot/guides/first-app/)
+- [Back up the server](/FirstBoot/operate/backups/) and [set up alerts](/FirstBoot/operate/alerts/), the two things the installer lists as left for later when you skipped them.
