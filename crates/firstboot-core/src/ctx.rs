@@ -54,7 +54,14 @@ pub struct Ctx {
 
 impl Ctx {
     pub fn new(root: impl Into<PathBuf>, ui: Ui) -> Ctx {
-        Ctx { root: root.into(), dry_run: false, sandbox: false, answers: Answers::default(), ui, commands: Vec::new() }
+        Ctx {
+            root: root.into(),
+            dry_run: false,
+            sandbox: false,
+            answers: Answers::default(),
+            ui,
+            commands: Vec::new(),
+        }
     }
 
     /// True when running against the real machine (not a test root).
@@ -72,7 +79,8 @@ impl Ctx {
 
     fn backup_path(&self, abs: &str, suffix: &str) -> PathBuf {
         let name: String = abs.trim_start_matches('/').replace('/', "__");
-        self.path("/var/lib/firstboot/backups").join(format!("{name}.{suffix}"))
+        self.path("/var/lib/firstboot/backups")
+            .join(format!("{name}.{suffix}"))
     }
 
     pub fn read(&self, abs: &str) -> Result<Option<String>> {
@@ -141,10 +149,17 @@ impl Ctx {
 
     /// Runs a command that changes the system. Skipped (and recorded) in dry-run and on a test root.
     pub fn run(&mut self, prog: &str, args: &[&str]) -> Result<CmdOut> {
-        let line = std::iter::once(prog).chain(args.iter().copied()).collect::<Vec<_>>().join(" ");
+        let line = std::iter::once(prog)
+            .chain(args.iter().copied())
+            .collect::<Vec<_>>()
+            .join(" ");
         self.commands.push(line);
         if self.dry_run || !self.live() {
-            return Ok(CmdOut { status: 0, stdout: String::new(), stderr: String::new() });
+            return Ok(CmdOut {
+                status: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            });
         }
         exec(prog, args)
     }
@@ -153,14 +168,22 @@ impl Ctx {
     pub fn run_ok(&mut self, prog: &str, args: &[&str]) -> Result<CmdOut> {
         let out = self.run(prog, args)?;
         if !out.ok() {
-            bail!("`{prog} {}` failed ({}): {}", args.join(" "), out.status, out.stderr.trim());
+            bail!(
+                "`{prog} {}` failed ({}): {}",
+                args.join(" "),
+                out.status,
+                out.stderr.trim()
+            );
         }
         Ok(out)
     }
 }
 
 fn exec(prog: &str, args: &[&str]) -> Result<CmdOut> {
-    let out = Command::new(prog).args(args).output().with_context(|| format!("running {prog}"))?;
+    let out = Command::new(prog)
+        .args(args)
+        .output()
+        .with_context(|| format!("running {prog}"))?;
     Ok(CmdOut {
         status: out.status.code().unwrap_or(-1),
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -171,7 +194,9 @@ fn exec(prog: &str, args: &[&str]) -> Result<CmdOut> {
 #[cfg(unix)]
 fn mode_of(p: &Path) -> Option<u32> {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(p).ok().map(|m| m.permissions().mode() & 0o7777)
+    std::fs::metadata(p)
+        .ok()
+        .map(|m| m.permissions().mode() & 0o7777)
 }
 #[cfg(not(unix))]
 fn mode_of(_: &Path) -> Option<u32> {

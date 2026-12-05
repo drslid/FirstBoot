@@ -34,8 +34,12 @@ pub struct State {
 impl State {
     pub fn load(path: &Path) -> Result<State> {
         match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).with_context(|| format!("reading {}", path.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State { version: 1, ..State::default() }),
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .with_context(|| format!("reading {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State {
+                version: 1,
+                ..State::default()
+            }),
             Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
         }
     }
@@ -56,7 +60,17 @@ impl State {
     }
 
     pub fn set(&mut self, id: &str, status: StepStatus, evidence: &str) {
-        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        self.steps.insert(id.to_string(), StepState { status, evidence: evidence.to_string(), at });
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.steps.insert(
+            id.to_string(),
+            StepState {
+                status,
+                evidence: evidence.to_string(),
+                at,
+            },
+        );
     }
 }

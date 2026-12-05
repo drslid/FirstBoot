@@ -25,7 +25,11 @@ pub fn run_steps(ctx: &mut Ctx, steps: &[Box<dyn Step>], opts: &RunOptions) -> i
     let mut state = match State::load(&state_path) {
         Ok(s) => s,
         Err(e) => {
-            ctx.ui.line(Tag::Fail, "cannot read the state file", Some(&format!("{e:#}")));
+            ctx.ui.line(
+                Tag::Fail,
+                "cannot read the state file",
+                Some(&format!("{e:#}")),
+            );
             return exit::FAILED;
         }
     };
@@ -55,14 +59,17 @@ pub fn run_steps(ctx: &mut Ctx, steps: &[Box<dyn Step>], opts: &RunOptions) -> i
         }
 
         if ctx.dry_run {
-            ctx.ui.line(Tag::Skip, &format!("{label}: would apply"), Some(&progress));
+            ctx.ui
+                .line(Tag::Skip, &format!("{label}: would apply"), Some(&progress));
             continue;
         }
 
         state.set(step.id(), StepStatus::Running, "");
         let _ = state.save(&state_path);
 
-        let result = step.apply(ctx).and_then(|evidence| step.verify(ctx).map(|_| evidence));
+        let result = step
+            .apply(ctx)
+            .and_then(|evidence| step.verify(ctx).map(|_| evidence));
         match result {
             Ok(evidence) => {
                 ctx.ui.line(Tag::Ok, &label, Some(&evidence));
@@ -78,7 +85,14 @@ pub fn run_steps(ctx: &mut Ctx, steps: &[Box<dyn Step>], opts: &RunOptions) -> i
     exit::DONE
 }
 
-fn finish_error(ctx: &mut Ctx, state: &mut State, step: &dyn Step, label: &str, err: StepError, rollback: bool) -> i32 {
+fn finish_error(
+    ctx: &mut Ctx,
+    state: &mut State,
+    step: &dyn Step,
+    label: &str,
+    err: StepError,
+    rollback: bool,
+) -> i32 {
     let state_path = ctx.state_path();
     let (code, tag, status) = match &err {
         StepError::Refused(_) => (exit::REFUSED, Tag::Fail, StepStatus::Failed),
@@ -88,8 +102,14 @@ fn finish_error(ctx: &mut Ctx, state: &mut State, step: &dyn Step, label: &str, 
     ctx.ui.line(tag, label, Some(&err.to_string()));
     if rollback && matches!(err, StepError::Failed(_)) {
         match step.rollback(ctx) {
-            Ok(()) => ctx.ui.line(Tag::Ok, &format!("{} rolled back", step.id()), None),
-            Err(e) => ctx.ui.line(Tag::Fail, &format!("{} rollback failed", step.id()), Some(&e.to_string())),
+            Ok(()) => ctx
+                .ui
+                .line(Tag::Ok, &format!("{} rolled back", step.id()), None),
+            Err(e) => ctx.ui.line(
+                Tag::Fail,
+                &format!("{} rollback failed", step.id()),
+                Some(&e.to_string()),
+            ),
         }
     }
     if !ctx.dry_run {

@@ -52,25 +52,51 @@ pub struct Ui {
 
 impl Ui {
     pub fn detect(plain: bool, json: bool, quiet: bool) -> Ui {
-        let colour = !plain && !json && std::env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal();
-        Ui { colour, json, quiet }
+        let colour = !plain
+            && !json
+            && std::env::var_os("NO_COLOR").is_none()
+            && std::io::stdout().is_terminal();
+        Ui {
+            colour,
+            json,
+            quiet,
+        }
     }
 
     pub fn plain() -> Ui {
-        Ui { colour: false, json: false, quiet: false }
+        Ui {
+            colour: false,
+            json: false,
+            quiet: false,
+        }
     }
 
     /// Renders one boot line: tag, message, evidence on the right.
     pub fn render(&self, tag: Tag, msg: &str, evidence: Option<&str>) -> String {
         if self.json {
-            let ev = evidence.map(|e| format!(",\"evidence\":{}", json_str(e))).unwrap_or_default();
-            return format!("{{\"tag\":\"{}\",\"message\":{}{}}}", tag.json(), json_str(msg), ev);
+            let ev = evidence
+                .map(|e| format!(",\"evidence\":{}", json_str(e)))
+                .unwrap_or_default();
+            return format!(
+                "{{\"tag\":\"{}\",\"message\":{}{}}}",
+                tag.json(),
+                json_str(msg),
+                ev
+            );
         }
-        let tag_text = if self.colour { format!("{}{}\x1b[0m", tag.colour(), tag.text()) } else { tag.text().to_string() };
+        let tag_text = if self.colour {
+            format!("{}{}\x1b[0m", tag.colour(), tag.text())
+        } else {
+            tag.text().to_string()
+        };
         match evidence {
             Some(e) if !e.is_empty() => {
                 let pad = 46usize.saturating_sub(msg.chars().count());
-                let e = if self.colour { format!("\x1b[38;2;143;163;152m{e}\x1b[0m") } else { e.to_string() };
+                let e = if self.colour {
+                    format!("\x1b[38;2;143;163;152m{e}\x1b[0m")
+                } else {
+                    e.to_string()
+                };
                 format!("{tag_text} {msg}{}  {e}", " ".repeat(pad))
             }
             _ => format!("{tag_text} {msg}"),

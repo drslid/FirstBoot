@@ -7,9 +7,14 @@ license.workspace = true
 
 [dependencies]
 firstboot-core = { path = "../firstboot-core" }
+firstboot-acme = { path = "../firstboot-acme" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
+qrcode = { version = "0.14", default-features = false }
+png = "0.17"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 
 [dev-dependencies]
 tempfile.workspace = true

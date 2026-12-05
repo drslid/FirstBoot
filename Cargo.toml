@@ -6,6 +6,8 @@ members = [
   "crates/firstboot-cli",
   "crates/firstboot-server",
   "crates/firstboot-mcp",
+  "crates/firstboot-acme",
+  "crates/firstboot-helper",
 ]
 
 [workspace.package]

@@ -1,0 +1,69 @@
+/* FirstBoot design tokens. Source of truth: FIRSTBOOT-PROJECT-PROMPT.md section 6.2.1.
+   Night is the default; Day follows the system. A data-theme attribute forces one of them. */
+
+:root {
+  --ground: #0a100d;
+  --surface: #101814;
+  --raised: #16201b;
+  --line: #22312a;
+  --line-soft: #1a2621;
+  --ink: #e7f0ea;
+  --muted: #8fa398;
+  --faint: #7a8d82;
+  --phosphor: #4fe3a1;
+  --phosphor-ink: #06140d;
+  --phosphor-wash: #12261c;
+  --signal: #5cc8f0;
+  --amber: #f2b84b;
+  --coral: #ff6b6b;
+
+  --sans: "Geist", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: "Geist Mono", ui-monospace, "JetBrains Mono", "Cascadia Code", Menlo, Consolas, monospace;
+  --radius: 10px;
+  color-scheme: dark;
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="night"]) {
+    --ground: #f4f7f5;
+    --surface: #ffffff;
+    --raised: #eef3f0;
+    --line: #d9e2dc;
+    --line-soft: #e6ece8;
+    --ink: #0f1713;
+    --muted: #56675d;
+    --faint: #5f7167;
+    --phosphor: #097a49;
+    --phosphor-ink: #ffffff;
+    --phosphor-wash: #e3f4ea;
+    --signal: #0a6e96;
+    --amber: #8a5a00;
+    --coral: #c43a3a;
+    color-scheme: light;
+  }
+}
+
+:root[data-theme="day"] {
+  --ground: #f4f7f5;
+  --surface: #ffffff;
+  --raised: #eef3f0;
+  --line: #d9e2dc;
+  --line-soft: #e6ece8;
+  --ink: #0f1713;
+  --muted: #56675d;
+  --faint: #5f7167;
+  --phosphor: #097a49;
+  --phosphor-ink: #ffffff;
+  --phosphor-wash: #e3f4ea;
+  --signal: #0a6e96;
+  --amber: #8a5a00;
+  --coral: #c43a3a;
+  color-scheme: light;
+}
+
+
+@font-face { font-family: "Geist"; src: url("/fonts/Geist-Regular.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "Geist"; src: url("/fonts/Geist-Medium.woff2") format("woff2"); font-weight: 500; font-display: swap; }
+@font-face { font-family: "Geist"; src: url("/fonts/Geist-SemiBold.woff2") format("woff2"); font-weight: 600; font-display: swap; }
+@font-face { font-family: "Geist Mono"; src: url("/fonts/GeistMono-Regular.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "Geist Mono"; src: url("/fonts/GeistMono-SemiBold.woff2") format("woff2"); font-weight: 600; font-display: swap; }

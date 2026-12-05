@@ -4,9 +4,33 @@ description = "The private panel (axum) of FirstBoot"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+build = "build.rs"
+
+[lib]
+name = "firstboot_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "firstboot-server"
+path = "src/main.rs"
 
 [dependencies]
-firstboot-core = { path = "../firstboot-core" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+clap.workspace = true
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "macros", "time", "sync", "signal", "process", "io-util"] }
+argon2 = { version = "0.6.0", features = ["password-hash"] }
+hmac = "0.13.0"
+sha1 = "0.11.0"
+sha2 = "0.11.3"
+getrandom = "0.4.3"
+rust-embed = { version = "8.14.0", features = ["interpolate-folder-path"] }
+futures-util = "0.3.34"
+qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
+libc = "0.2.191"
+
+[dev-dependencies]
+http-body-util = "0.1.5"
+tower = { version = "0.5.3", features = ["util"] }

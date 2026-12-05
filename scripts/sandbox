@@ -9,6 +9,7 @@
 #   FB_SANDBOX_PORT_BASE  first SSH port on 127.0.0.1 (default 2222); targets use base, base+1, ...
 #   FIRSTBOOT_BIN         the firstboot binary that `push` and `install` copy in (default target/debug/firstboot)
 #
+# Container engines need a real filesystem under /var/lib/{docker,containerd,kiri}, so those are volumes.
 # A privileged container shares the host kernel: FirstBoot runs here with FIRSTBOOT_SANDBOX=1, which makes it report
 # host-wide settings (sysctl, kernel modules) instead of writing them. Nothing is published on a public address.
 set -euo pipefail
@@ -53,6 +54,7 @@ case "$CMD" in
       # --userns=host is needed when the Docker daemon remaps user namespaces; harmless otherwise
       docker run -d --name "$NAME" --hostname "firstboot-$TARGET" --privileged --userns=host --cgroupns=host \
         -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /run/lock \
+        -v /var/lib/docker -v /var/lib/containerd -v /var/lib/kiri \
         -p "127.0.0.1:$PORT:22" "$PREFIX:$TARGET" >/dev/null
     else
       docker run -d --name "$NAME" --hostname "firstboot-$TARGET" -p "127.0.0.1:$PORT:22" "$PREFIX:$TARGET" >/dev/null

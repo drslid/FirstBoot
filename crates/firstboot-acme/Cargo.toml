@@ -1,0 +1,24 @@
+[package]
+name = "firstboot-acme"
+description = "Certificates for FirstBoot: ACME (HTTP-01 through a webroot), storage, renewal that follows ARI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "firstboot-acme"
+path = "src/main.rs"
+
+[dependencies]
+instant-acme = { version = "0.8", default-features = false, features = ["hyper-rustls", "ring", "rcgen", "time", "x509-parser"] }
+tokio = { version = "1", default-features = false, features = ["rt", "time", "net"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+x509-parser = { version = "0.18", default-features = false }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }

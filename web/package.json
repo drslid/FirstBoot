@@ -1,0 +1,25 @@
+{
+  "name": "firstboot-panel",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "license": "Apache-2.0",
+  "scripts": {
+    "dev": "vite",
+    "build": "node scripts/check-strings.mjs && vite build && node scripts/post-build.mjs",
+    "check": "svelte-check --tsconfig ./tsconfig.json",
+    "fonts": "node scripts/fonts.mjs",
+    "test:screens": "node tests/screens.mjs"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "@tailwindcss/vite": "^4.3.5",
+    "axe-core": "^4.14.1",
+    "puppeteer-core": "^26.0.0",
+    "svelte": "^5.60.2",
+    "svelte-check": "^4.7.9",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.1"
+  }
+}

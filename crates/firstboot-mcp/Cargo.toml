@@ -4,9 +4,45 @@ description = "The MCP server of FirstBoot"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "firstboot_mcp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "firstboot-mcp"
+path = "src/main.rs"
 
 [dependencies]
 firstboot-core = { path = "../firstboot-core" }
 anyhow.workspace = true
+thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+clap.workspace = true
+rmcp = { version = "3.12.1", default-features = false, features = ["server", "transport-streamable-http-server"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "time", "sync", "fs", "signal", "io-util"] }
+tokio-util = "0.7"
+http = "1"
+http-body-util = "0.1"
+bytes = "1"
+async-trait = "0.1"
+base64 = "0.22"
+sha1 = "0.10"
+sha2 = "0.10"
+hmac = "0.12"
+getrandom = "0.3"
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "fast"] }
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash"] }
+regex = "1"
+url = "2"
+serde_urlencoded = "0.7"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+subtle = "2"
+
+[dev-dependencies]
+tempfile.workspace = true
+rmcp = { version = "3.12.1", default-features = false, features = ["server", "client", "transport-streamable-http-server", "transport-streamable-http-client-reqwest", "reqwest"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "form"] }

@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "firstboot_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "firstboot"
 path = "src/main.rs"
@@ -12,6 +16,16 @@ path = "src/main.rs"
 [dependencies]
 firstboot-core = { path = "../firstboot-core" }
 firstboot-steps = { path = "../firstboot-steps" }
+firstboot-acme = { path = "../firstboot-acme" }
 anyhow.workspace = true
-clap.workspace = true
+clap = { workspace = true, features = ["string"] }
 serde_json.workspace = true
+clap_complete = { version = "4.6.12", default-features = false }
+clap_mangen = { version = "0.3.4", default-features = false }
+qrcode = { version = "0.15.0", default-features = false }
+serde_yaml_ng = "0.10.0"
+sha2 = "0.11.3"
+serde = { workspace = true, features = ["derive"] }
+
+[dev-dependencies]
+tempfile.workspace = true

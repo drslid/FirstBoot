@@ -7,3 +7,13 @@
 *.pem
 .DS_Store
 /.sandbox/
+/.scratch/
+# The panel's UI tests regenerate every screenshot; only the ones the README shows are published.
+/docs/assets/screens/*
+!/docs/assets/screens/home-desktop-night.png
+!/docs/assets/screens/network-devices-desktop-night.png
+!/docs/assets/screens/security-internet-desktop-night.png
+!/docs/assets/screens/home-phone-day.png
+!/docs/assets/screens/network-ad-blocking-phone-night.png
+/web/node_modules/
+/web/dist/
