@@ -131,6 +131,19 @@ fn waiting_exits_3_and_refusal_exits_4_without_rollback() {
 }
 
 #[test]
+fn a_second_run_at_the_same_time_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ctx = Ctx::new(dir.path(), Ui::plain());
+    let (s, applied, _) = fake("01", "/etc/one", || Ok(()));
+    let _held = firstboot_core::lock(&ctx.state_path().with_extension("lock"), false).unwrap();
+    assert_eq!(
+        run_steps(&mut ctx, &[s], &RunOptions::default()),
+        exit::REFUSED
+    );
+    assert_eq!(applied.get(), 0);
+}
+
+#[test]
 fn dry_run_changes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let mut ctx = Ctx::new(dir.path(), Ui::plain());

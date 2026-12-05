@@ -54,8 +54,8 @@ Before it starts a stack, FirstBoot rewrites the Compose file with these default
 | `security_opt` | `no-new-privileges:true` is added |
 | Named volumes | rewritten to `./data/<volume>` bind mounts, and removed from the top-level `volumes` |
 | The web port | published as `127.0.0.1:<host_port>:<port>`, or `<VPN address>:<host_port>:<port>` with `vpn-only` |
-| A declared non-web port | published as `<port>:<port>/<protocol>` on every address |
-| Any other published port | moved to `127.0.0.1`; the host port is kept, or is the container port if none was given |
+| A declared non-web port | published as `0.0.0.0:<port>:<port>/<protocol>`, on every address (Docker's default host address is now the loopback, so it is written out) |
+| Any other published port | moved to `127.0.0.1`; the host port is kept, or is the container port if none was given. An explicit host address other than the loopback (or the VPN address of a private app) is replaced by `127.0.0.1` |
 | `env_file` | `.env` is added to a service when you store a variable with `app env set` |
 | Images | pinned by digest after the pull (`image: repo:tag@sha256:...`) |
 
@@ -63,24 +63,36 @@ Memory is checked before anything starts. The sum of the limits (256 MiB per con
 
 ## Safety analysis
 
-`firstboot app deploy` analyses the stack before it does anything.
+`firstboot app deploy` analyses the stack before it does anything. The rules are an allowlist: a service key that is not on the list is refused by name, because a Compose file runs as root through `docker compose`.
 
 | Id | Level | Trigger |
 |---|---|---|
-| `privileged` | refuse | `privileged: true` |
-| `host-namespace` | refuse | `network_mode`, `pid`, `ipc` or `userns_mode` set to `host` |
-| `capabilities` | refuse | `cap_add` with `ALL`, `SYS_ADMIN`, `SYS_PTRACE`, `NET_ADMIN` or `SYS_MODULE` |
+| `unknown-key` | refuse | a key that is not allowed: at the top (`include`, `name`, ...) or in a service. Allowed service keys: `image`, `build`, `command`, `entrypoint`, `environment`, `env_file`, `ports`, `expose`, `volumes`, `depends_on`, `restart`, `healthcheck`, `working_dir`, `user`, `labels`, `networks`, `network_mode`, `deploy` (limits only), `mem_limit`, `memswap_limit`, `mem_reservation`, `cpus`, `cpu_*`, `pids_limit`, `tmpfs`, `read_only`, `init`, `stop_grace_period`, `stop_signal`, `hostname`, `secrets`, `configs`, `cap_add`, `cap_drop`, `security_opt`, `links`, `logging`, `ulimits`, `shm_size`, `tty`, `stdin_open`, `platform`, `pull_policy`, `profiles`, `scale`, and `x-` extensions |
+| `risky-key` | refuse | `devices`, `device_cgroup_rules`, `extends`, `volumes_from`, `external_links`, `cgroup_parent`, `group_add`, `sysctls`, `storage_opt`, `runtime`, `container_name`, `extra_hosts`, `dns`, and a few more, each with its reason |
+| `privileged` | refuse | `privileged` set to anything that is not clearly false (`true`, `"true"`, `yes`, `1`, `${VAR}`) |
+| `host-namespace` | refuse | `network_mode`, `pid` or `ipc` set to `host`, to a container, or to anything but `none`, `bridge`, `private`, `shareable` or a service of the same file; any `uts` or `userns_mode`; a `cgroup` other than `private` |
+| `capabilities` | refuse | any `cap_add` other than `NET_BIND_SERVICE` (matched without case and with or without the `CAP_` prefix) |
 | `unconfined` | refuse | a `security_opt` containing `unconfined` |
+| `security-opt` | refuse | any other `security_opt` than `no-new-privileges` (`label=disable`, ...) |
 | `engine-socket` | refuse | a mount of `docker.sock` or Kiri's socket |
-| `host-mount` | refuse | a mount of `/`, `/etc`, `/proc`, `/sys`, `/root`, `/var/lib/firstboot`, any other absolute path outside `/srv/apps/<name>`, or a path that climbs out with `..` |
+| `host-mount` | refuse | a bind mount that is not under `/srv/apps/<name>/`. The path is checked as written: `..`, `~` and `$` are refused, and `/srv/apps/<name>2` is another folder. A mount option other than `ro`, `rw`, `z`, `Z`, `nocopy`, `cached`, `delegated`, `consistent`, `private`, `rprivate`, `slave`, `rslave` is refused, as is a bind path that leads out of the folder through a symbolic link |
+| `volume-driver` | refuse | a top-level volume with `driver_opts`, `external`, `name` or a driver other than `local` (it could bind any folder of the server or reuse another app's data) |
+| `network` | refuse | a top-level network with `external`, `name`, `driver_opts` or a driver other than `bridge` |
+| `host-file` | refuse | an `env_file`, a build context or Dockerfile, or a top-level `secrets`/`configs` `file` outside `/srv/apps/<name>/`; a `secrets`/`configs` entry that reads the environment or is external |
+| `build-key`, `deploy-key`, `logging` | refuse | a `build` key other than `context`, `dockerfile`, `args`, `target`, `labels`, or a remote context; a `deploy` key other than `resources` (cpus, memory, pids), `replicas`, `restart_policy`, `labels`; a logging driver other than `json-file`, `local`, `none` |
+| `port-address` | refuse | a published port whose host address is not an IP address |
 | `no-image` | refuse | a service with neither `image` nor `build` |
 | `latest-tag` | warn | an image with no tag, or `latest`: it is pinned by digest at deploy |
 | `build` | warn | a service that builds on the server, which can exhaust memory on a small VPS |
 | `plain-secret` | warn | a variable whose name holds `password`, `secret`, `token`, `api_key` or `private_key` and that has a value in the file. The value is never printed. |
-| `public-port` | fixed | a port published on every address; it now stays on loopback |
+| `public-port` | fixed | a port published on every address, or on an explicit public address; it now stays on loopback |
 | `limits` | fixed | a service with no memory limit; the default is applied |
 
 A refusal stops the deploy with exit code 4 unless you pass `--allow-unsafe`, which turns refusals into warnings. Warnings do not stop it.
+
+### A Compose file from the panel or from standard input
+
+A file given with `--compose -` (the panel's Compose box) is untrusted. `--allow-unsafe` does not apply to it, and the `x-firstboot` block cannot choose public names (`public.domains`), open ports (`ports`), follow an image (`follow`) or pick the loopback port (`public.host_port`): those keys are ignored with a warning. Names come from `--domain`, and every name is checked as a domain name, lower-cased, and refused when it already belongs to another app, the panel, the MCP endpoint or the server's own domain.
 
 ## Examples
 

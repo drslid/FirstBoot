@@ -1,5 +1,5 @@
 //! Fixture data for `--demo`, the UI tests and the screenshots. It behaves like a small
-//! server: changes stick, and the last reversible one can be undone.
+//! server: changes stick, and Undo runs the opposite action like the real backend does.
 
 use super::{
     Action, Backend, BackendError, BackendResult, DeploySpec, Outcome, Query, QueryFilter,
@@ -93,7 +93,6 @@ struct State {
 
 struct Inner {
     st: State,
-    snapshot: Option<State>,
     log: Vec<Value>,
     next_id: u64,
     last_gen: u64,
@@ -334,7 +333,6 @@ impl DemoBackend {
     pub fn new() -> Self {
         let mut inner = Inner {
             st: initial_state(),
-            snapshot: None,
             log: Vec::new(),
             next_id: 1,
             last_gen: unix_now(),
@@ -450,10 +448,6 @@ impl Inner {
             .iter_mut()
             .find(|a| a["name"] == name)
             .ok_or_else(|| BackendError::NotFound(format!("no app named {name}")))
-    }
-
-    fn save_undo(&mut self) {
-        self.snapshot = Some(self.st.clone());
     }
 }
 
@@ -951,7 +945,6 @@ impl Backend for DemoBackend {
                 app["source"] = json!(spec.source);
                 app["warnings"] = json!(warnings);
                 app["started_at"] = json!(now);
-                g.save_undo();
                 g.st.apps.push(app.clone());
                 let mut steps = vec![
                     json!({"state": "ok", "kind": "pull", "params": {"image": format!("{image}:{tag}")}, "evidence": "9 s"}),
@@ -1012,17 +1005,13 @@ impl Backend for DemoBackend {
                 ))
             }
             Action::AppExposure { name, public } => {
-                g.save_undo();
                 let app = g.app_mut(name)?;
                 if *public && app["domain"].is_null() {
                     app["domain"] = json!(format!("{name}.example.com"));
                     app["cert"] = json!({"expires_at": now + 89 * DAY});
                 }
                 app["exposure"] = json!(if *public { "public" } else { "vpn" });
-                Ok(Outcome::undoable(
-                    json!({"exposure": app["exposure"]}),
-                    if *public { "app_exposed" } else { "app_hidden" },
-                ))
+                Ok(Outcome::done(json!({"exposure": app["exposure"]})))
             }
             Action::DeviceAdd(d) => {
                 let n = g.st.next_device;
@@ -1066,14 +1055,12 @@ impl Backend for DemoBackend {
                 ))
             }
             Action::DeviceRevoke { id } => {
-                g.save_undo();
                 let before = g.st.devices.len();
                 g.st.devices.retain(|d| d["id"] != id.as_str());
                 if g.st.devices.len() == before {
-                    g.snapshot = None;
                     return Err(missing("device"));
                 }
-                Ok(Outcome::undoable(json!({"id": id}), "device_revoked"))
+                Ok(Outcome::done(json!({"id": id})))
             }
             Action::DeviceLevel { id, level } => {
                 let d =
@@ -1085,11 +1072,9 @@ impl Backend for DemoBackend {
                 Ok(Outcome::done(json!({"level": level})))
             }
             Action::BlockingPause { minutes, device } => {
-                g.save_undo();
                 g.st.paused = Some((now + u64::from(*minutes) * 60, device.clone()));
-                Ok(Outcome::undoable(
+                Ok(Outcome::done(
                     json!({"until": now + u64::from(*minutes) * 60}),
-                    "blocking_paused",
                 ))
             }
             Action::BlockingResume => {
@@ -1097,21 +1082,19 @@ impl Backend for DemoBackend {
                 Ok(Outcome::done(json!({})))
             }
             Action::ListToggle { id, enabled } => {
-                g.save_undo();
                 let l =
                     g.st.lists
                         .iter_mut()
                         .find(|l| l["id"] == id.as_str())
                         .ok_or_else(|| missing("list"))?;
                 l["enabled"] = json!(enabled);
-                Ok(Outcome::undoable(json!({}), "list_toggled"))
+                Ok(Outcome::done(json!({})))
             }
             Action::ListAdd {
                 name,
                 url,
                 catalogue_id,
             } => {
-                g.save_undo();
                 let (id, label) = match (catalogue_id, url) {
                     (Some(c), _) => (
                         c.clone(),
@@ -1136,23 +1119,20 @@ impl Backend for DemoBackend {
                     }
                 };
                 if g.st.lists.iter().any(|l| l["id"] == id.as_str()) {
-                    g.snapshot = None;
                     return Err(BackendError::Refused("that list is already added".into()));
                 }
                 let entries = 8_000 + seed_of(&id) % 60_000;
                 g.st.lists.push(json!({"id": id, "name": label, "category": "custom", "entries": entries, "enabled": true, "last_refresh": now,
                     "mem_mb": (entries as f64 / 9_000.0).round(), "hits_24h": 0, "url": url}));
-                Ok(Outcome::undoable(json!({"id": id}), "list_added"))
+                Ok(Outcome::done(json!({"id": id})))
             }
             Action::ListRemove { id } => {
-                g.save_undo();
                 let before = g.st.lists.len();
                 g.st.lists.retain(|l| l["id"] != id.as_str());
                 if before == g.st.lists.len() {
-                    g.snapshot = None;
                     return Err(missing("list"));
                 }
-                Ok(Outcome::undoable(json!({}), "list_removed"))
+                Ok(Outcome::done(json!({})))
             }
             Action::ListsRefresh => {
                 for l in &mut g.st.lists {
@@ -1165,86 +1145,80 @@ impl Backend for DemoBackend {
                 domain,
                 minutes,
             } => {
-                g.save_undo();
                 if g.st
                     .rules
                     .iter()
                     .any(|r| r["domain"] == domain.as_str() && r["kind"] == kind.as_str())
                 {
-                    g.snapshot = None;
                     return Err(BackendError::Refused("that rule exists already".into()));
                 }
                 let id = format!("r{}", g.next_id + seed_of(domain) % 997);
                 g.st.rules.insert(0, json!({"id": id, "kind": kind, "domain": domain, "expires_at": minutes.map(|m| now + u64::from(m) * 60), "created_at": now}));
-                Ok(Outcome::undoable(json!({"id": id}), "rule_added"))
+                Ok(Outcome::done(json!({"id": id})))
             }
             Action::RuleRemove { id } => {
-                g.save_undo();
                 let before = g.st.rules.len();
                 g.st.rules.retain(|r| r["id"] != id.as_str());
                 if before == g.st.rules.len() {
-                    g.snapshot = None;
                     return Err(missing("rule"));
                 }
-                Ok(Outcome::undoable(json!({}), "rule_removed"))
+                Ok(Outcome::done(json!({})))
+            }
+            Action::RuleRevert { kind, domain } => {
+                let before = g.st.rules.len();
+                g.st.rules
+                    .retain(|r| !(r["domain"] == domain.as_str() && r["kind"] == kind.as_str()));
+                if before == g.st.rules.len() {
+                    return Err(missing("rule"));
+                }
+                Ok(Outcome::done(json!({})))
             }
             Action::ExposureSet { id, open } => {
-                g.save_undo();
                 let e =
                     g.st.exposure
                         .iter_mut()
                         .find(|e| e["id"] == id.as_str())
                         .ok_or_else(|| missing("entry"))?;
                 if !open && e["can_close"] != true {
-                    g.snapshot = None;
                     return Err(BackendError::Refused("this entry has to stay open: closing it would cut you off or stop certificates".into()));
                 }
                 e["open"] = json!(open);
                 e["state"] = json!(if *open { "ok" } else { "skip" });
-                Ok(Outcome::undoable(
-                    json!({}),
-                    if *open { "port_opened" } else { "port_closed" },
-                ))
+                Ok(Outcome::done(json!({})))
             }
             Action::BanAdd {
                 address,
                 minutes,
                 reason,
             } => {
-                g.save_undo();
                 g.st.bans.insert(0, json!({"address": address, "reason": reason.clone().unwrap_or_else(|| "Blocked by you".into()), "scenario": "manual", "source": "you",
                     "since": now, "expires_at": now + u64::from(*minutes) * 60}));
-                Ok(Outcome::undoable(json!({}), "ban_added"))
+                Ok(Outcome::done(json!({})))
             }
             Action::BanRemove { address } => {
-                g.save_undo();
                 let before = g.st.bans.len();
                 g.st.bans.retain(|b| b["address"] != address.as_str());
                 if before == g.st.bans.len() {
-                    g.snapshot = None;
                     return Err(missing("address"));
                 }
-                Ok(Outcome::undoable(json!({}), "ban_removed"))
+                Ok(Outcome::done(json!({})))
             }
             Action::TrustAdd {
                 address,
                 reason,
                 days,
             } => {
-                g.save_undo();
                 g.st.bans.retain(|b| b["address"] != address.as_str());
                 g.st.trusted.push(json!({"address": address, "reason": reason.clone().unwrap_or_default(), "added_at": now,
                     "expires_at": days.map(|d| now + u64::from(d) * DAY), "yours": false}));
-                Ok(Outcome::undoable(json!({}), "trust_added"))
+                Ok(Outcome::done(json!({})))
             }
             Action::TrustRemove { address } => {
-                g.save_undo();
                 if g.st
                     .trusted
                     .iter()
                     .any(|t| t["address"] == address.as_str() && t["yours"] == true)
                 {
-                    g.snapshot = None;
                     return Err(BackendError::Refused(
                         "your own address stays trusted, so you cannot lock yourself out".into(),
                     ));
@@ -1252,27 +1226,23 @@ impl Backend for DemoBackend {
                 let before = g.st.trusted.len();
                 g.st.trusted.retain(|t| t["address"] != address.as_str());
                 if before == g.st.trusted.len() {
-                    g.snapshot = None;
                     return Err(missing("address"));
                 }
-                Ok(Outcome::undoable(json!({}), "trust_removed"))
+                Ok(Outcome::done(json!({})))
             }
             Action::CheckFix { id } => {
-                g.save_undo();
                 let before = g.st.findings.len();
                 if g.st
                     .findings
                     .iter()
                     .any(|f| f["id"] == id.as_str() && f["fix"].is_null())
                 {
-                    g.snapshot = None;
                     return Err(BackendError::Refused(
                         "this one has no safe automatic fix".into(),
                     ));
                 }
                 g.st.findings.retain(|f| f["id"] != id.as_str());
                 if before == g.st.findings.len() {
-                    g.snapshot = None;
                     return Err(missing("finding"));
                 }
                 if id == "shop_published_port" {
@@ -1287,7 +1257,7 @@ impl Backend for DemoBackend {
                         }
                     }
                 }
-                Ok(Outcome::undoable(json!({}), "fix_applied"))
+                Ok(Outcome::done(json!({})))
             }
             Action::UpdateCheck => {
                 g.st.updates_checked_at = now;
@@ -1386,26 +1356,13 @@ impl Backend for DemoBackend {
                 Ok(Outcome::done(json!({"profile": profile})))
             }
             Action::McpRevoke { id } => {
-                g.save_undo();
                 let before = g.st.mcp.len();
                 g.st.mcp.retain(|c| c["id"] != id.as_str());
                 if before == g.st.mcp.len() {
-                    g.snapshot = None;
                     return Err(missing("client"));
                 }
-                Ok(Outcome::undoable(json!({}), "mcp_revoked"))
+                Ok(Outcome::done(json!({})))
             }
-        }
-    }
-
-    fn undo(&self) -> BackendResult<()> {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        match g.snapshot.take() {
-            Some(s) => {
-                g.st = s;
-                Ok(())
-            }
-            None => Err(BackendError::Refused("nothing to undo".into())),
         }
     }
 }

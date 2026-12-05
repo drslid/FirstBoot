@@ -36,6 +36,8 @@ pub struct ClientInfo {
     pub client_id: String,
     pub name: String,
     pub redirect_uris: Vec<String>,
+    /// When the client registered itself here. `None` for a client described by a metadata document.
+    pub created_at: Option<u64>,
 }
 
 pub struct PendingAuth {
@@ -46,6 +48,10 @@ pub struct PendingAuth {
     pub requested: ScopeSet,
     pub offline: bool,
     pub created: Instant,
+    /// Unix time the request reached the server.
+    pub started_at: u64,
+    /// This client ID was approved by an owner before (a grant of it exists).
+    pub known_client: bool,
 }
 
 pub struct CodeRecord {
@@ -56,6 +62,7 @@ pub struct CodeRecord {
     pub scopes: ScopeSet,
     pub user: String,
     pub role: Role,
+    pub cred_version: String,
     pub expires: u64,
 }
 
@@ -76,8 +83,12 @@ pub struct AppState {
     pub ip_limiter: Limiter,
     /// Per address: dynamic client registration.
     pub reg_limiter: Limiter,
+    /// All addresses together: dynamic client registration.
+    pub reg_global_limiter: Limiter,
     /// Per address and per user name: sign-in attempts on the consent page.
     pub login_limiter: Limiter,
+    /// All addresses together: sign-in attempts (each one costs a password hash).
+    pub login_global_limiter: Limiter,
     pub cimd_cache: Mutex<HashMap<String, (Instant, ClientInfo)>>,
     pub pending: Mutex<HashMap<String, PendingAuth>>,
     pub codes: Mutex<HashMap<String, CodeRecord>>,

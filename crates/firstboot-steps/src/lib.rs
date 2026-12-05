@@ -53,6 +53,15 @@ pub mod blocky_api {
     pub use crate::apps::blocky::{ALLOW_FILE, CONFIG, DENY_FILE, LOG_DIR};
 }
 
+/// What `firstboot mcp install-allowlist` needs: the root-side check of the address list that `firstboot-mcp` writes for
+/// the public endpoint (see `final_steps::allowlist`). Run it as root after `firstboot-mcp allowlist`, before nginx reloads.
+pub mod mcp_api {
+    pub use crate::final_steps::allowlist::{
+        refresh as install_allowlist, validate as validate_allowlist, Outcome as AllowlistOutcome,
+        CANDIDATE as ALLOWLIST_CANDIDATE, ROOT_LIST as ALLOWLIST_ROOT,
+    };
+}
+
 pub mod vpn_api {
     pub use crate::apps::wireguard::{
         load_registry, parse_server, render_server, Device, Peer, Registry, ServerConf,

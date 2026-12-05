@@ -1,10 +1,11 @@
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::Ui;
+use crate::{safefs, Ui};
 
 /// The user's answers, loaded from `--answers <file>` for unattended runs and for tests.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -93,11 +94,65 @@ impl Ctx {
 
     /// Writes a file atomically with the given mode. Returns true when something changed.
     /// The original is saved once in `/var/lib/firstboot/backups` so that `restore_file` can put it back.
+    ///
+    /// The new file is created exclusively under a random name next to the target and renamed into place, so a link
+    /// planted in the folder by a less privileged user is never followed.
     pub fn write_file(&self, abs: &str, content: &str, mode: u32) -> Result<bool> {
+        self.write_file_inner(abs, content, mode, None)
+    }
+
+    /// Like `write_file`, for a file in a folder that a service user can write, with an owner (`user:group`, names or
+    /// numbers). The owner is set on the open file, never by path. A link, a FIFO or any non-regular file found at the
+    /// target is replaced, never read or followed. On a test root (not `/`) the owner is not applied.
+    pub fn write_file_owned(
+        &self,
+        abs: &str,
+        content: &str,
+        mode: u32,
+        owner: &str,
+    ) -> Result<bool> {
+        self.write_file_inner(abs, content, mode, Some(owner))
+    }
+
+    /// Reads a file that a less privileged user may control (see `safefs::read_untrusted`): no link, FIFO or device,
+    /// at most `max` bytes, UTF-8. `None` when absent.
+    pub fn read_untrusted(&self, abs: &str, max: u64) -> Result<Option<String>> {
+        match safefs::read_untrusted(&self.path(abs), max)? {
+            Some(b) => Ok(Some(
+                String::from_utf8(b).with_context(|| format!("{abs} is not UTF-8 text"))?,
+            )),
+            None => Ok(None),
+        }
+    }
+
+    fn write_file_inner(
+        &self,
+        abs: &str,
+        content: &str,
+        mode: u32,
+        owner: Option<&str>,
+    ) -> Result<bool> {
         let target = self.path(abs);
-        let existing = self.read(abs)?;
+        let ids = match owner {
+            Some(spec) if self.live() => match self.resolve_owner(spec) {
+                Ok(ids) => Some(ids),
+                Err(_) if self.dry_run => None,
+                Err(e) => return Err(e),
+            },
+            _ => None,
+        };
+        let existing = if owner.is_some() {
+            self.read_regular(&target)
+        } else {
+            self.read(abs)?
+        };
         let same_mode = mode_of(&target) == Some(mode);
-        if existing.as_deref() == Some(content) && same_mode {
+        let same_owner = match (ids, owner) {
+            (Some(want), _) => owner_of(&target) == Some(want),
+            (None, Some(_)) if self.live() => false,
+            _ => true,
+        };
+        if existing.as_deref() == Some(content) && same_mode && same_owner {
             return Ok(false);
         }
         if self.dry_run {
@@ -108,6 +163,10 @@ impl Ctx {
         if !orig.exists() && !absent.exists() {
             std::fs::create_dir_all(orig.parent().unwrap())?;
             match existing {
+                Some(text) if owner.is_some() => {
+                    let mode = mode_of(&target).unwrap_or(0o600);
+                    safefs::write_new(&orig, text.as_bytes(), mode, None)?;
+                }
                 Some(_) => {
                     std::fs::copy(&target, &orig)?;
                 }
@@ -117,11 +176,26 @@ impl Ctx {
         if let Some(dir) = target.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let tmp = target.with_extension("firstboot-tmp");
-        std::fs::write(&tmp, content)?;
-        set_mode(&tmp, mode)?;
-        std::fs::rename(&tmp, &target)?;
+        safefs::write_new(&target, content.as_bytes(), mode, ids)?;
         Ok(true)
+    }
+
+    /// The text of a regular file, without following a link or opening anything else; `None` otherwise.
+    fn read_regular(&self, target: &Path) -> Option<String> {
+        let bytes = safefs::read_untrusted(target, 4 << 20).ok()??;
+        String::from_utf8(bytes).ok()
+    }
+
+    /// `user:group` as numeric ids, from the passwd and group files of the root.
+    fn resolve_owner(&self, spec: &str) -> Result<safefs::Owner> {
+        let (user, group) = spec
+            .split_once(':')
+            .with_context(|| format!("owner `{spec}` is not user:group"))?;
+        let uid = lookup_id(&self.path("/etc/passwd"), user)
+            .with_context(|| format!("unknown user `{user}`"))?;
+        let gid = lookup_id(&self.path("/etc/group"), group)
+            .with_context(|| format!("unknown group `{group}`"))?;
+        Ok((uid, gid))
     }
 
     /// Puts back the original of a file written by `write_file` (or removes it if it did not exist).
@@ -130,7 +204,16 @@ impl Ctx {
         let orig = self.backup_path(abs, "orig");
         let absent = self.backup_path(abs, "absent");
         if orig.exists() {
-            std::fs::copy(&orig, &target)?;
+            let bytes = std::fs::read(&orig)?;
+            let mode = mode_of(&orig).unwrap_or(0o644);
+            if let Some(dir) = target.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            let owner = std::fs::symlink_metadata(&target)
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| (m.uid(), m.gid()));
+            safefs::write_new(&target, &bytes, mode, owner)?;
             std::fs::remove_file(&orig)?;
             Ok(true)
         } else if absent.exists() {
@@ -191,25 +274,105 @@ fn exec(prog: &str, args: &[&str]) -> Result<CmdOut> {
     })
 }
 
-#[cfg(unix)]
 fn mode_of(p: &Path) -> Option<u32> {
-    use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(p)
         .ok()
         .map(|m| m.permissions().mode() & 0o7777)
 }
-#[cfg(not(unix))]
-fn mode_of(_: &Path) -> Option<u32> {
+
+/// Owner of a regular file (not of what a link points to).
+fn owner_of(p: &Path) -> Option<safefs::Owner> {
+    let m = std::fs::symlink_metadata(p).ok()?;
+    m.is_file().then(|| (m.uid(), m.gid()))
+}
+
+/// The id in the third field of the `name:x:id:...` line of a passwd or group file; a number is its own id.
+fn lookup_id(file: &Path, name: &str) -> Option<u32> {
+    if let Ok(n) = name.parse::<u32>() {
+        return Some(n);
+    }
+    for line in std::fs::read_to_string(file).ok()?.lines() {
+        let mut f = line.split(':');
+        if f.next() == Some(name) {
+            return f.nth(1)?.parse().ok();
+        }
+    }
     None
 }
 
-#[cfg(unix)]
-fn set_mode(p: &Path, mode: u32) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode))?;
-    Ok(())
-}
-#[cfg(not(unix))]
-fn set_mode(_: &Path, _: u32) -> Result<()> {
-    Ok(())
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn ctx(root: &Path) -> Ctx {
+        Ctx::new(root, Ui::plain())
+    }
+
+    #[test]
+    fn write_file_ignores_a_link_at_the_old_temporary_name() {
+        let d = tempfile::tempdir().unwrap();
+        let c = ctx(d.path());
+        let dir = d.path().join("var/lib/panel");
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = d.path().join("etc-ld.so.preload");
+        symlink(&victim, dir.join("setup-token.firstboot-tmp")).unwrap();
+        assert!(c
+            .write_file("/var/lib/panel/setup-token", "t\n", 0o600)
+            .unwrap());
+        assert!(!victim.exists());
+        assert_eq!(mode_of(&dir.join("setup-token")), Some(0o600));
+    }
+
+    #[test]
+    fn write_file_owned_replaces_a_link_at_the_target() {
+        let d = tempfile::tempdir().unwrap();
+        let c = ctx(d.path());
+        let victim = d.path().join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        std::fs::create_dir_all(d.path().join("run")).unwrap();
+        symlink(&victim, d.path().join("run/allow")).unwrap();
+        assert!(c
+            .write_file_owned("/run/allow", "deny all;\n", 0o644, "root:root")
+            .unwrap());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        let md = std::fs::symlink_metadata(d.path().join("run/allow")).unwrap();
+        assert!(md.is_file());
+        assert_eq!(md.permissions().mode() & 0o7777, 0o644);
+        assert!(!c
+            .write_file_owned("/run/allow", "deny all;\n", 0o644, "root:root")
+            .unwrap());
+    }
+
+    #[test]
+    fn restore_file_does_not_write_through_a_link() {
+        let d = tempfile::tempdir().unwrap();
+        let c = ctx(d.path());
+        std::fs::create_dir_all(d.path().join("etc")).unwrap();
+        std::fs::write(d.path().join("etc/f"), "orig").unwrap();
+        c.write_file("/etc/f", "new", 0o600).unwrap();
+        let victim = d.path().join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        std::fs::remove_file(d.path().join("etc/f")).unwrap();
+        symlink(&victim, d.path().join("etc/f")).unwrap();
+        assert!(c.restore_file("/etc/f").unwrap());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("etc/f")).unwrap(),
+            "orig"
+        );
+    }
+
+    #[test]
+    fn owners_are_looked_up_in_the_root_files() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("passwd"),
+            "root:x:0:0::/root:/bin/sh\nsvc:x:998:997::/:/bin/false\n",
+        )
+        .unwrap();
+        assert_eq!(lookup_id(&d.path().join("passwd"), "svc"), Some(998));
+        assert_eq!(lookup_id(&d.path().join("passwd"), "nobody"), None);
+        assert_eq!(lookup_id(&d.path().join("passwd"), "42"), Some(42));
+    }
 }

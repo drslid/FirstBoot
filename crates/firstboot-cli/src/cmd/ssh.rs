@@ -386,6 +386,42 @@ fn remove_key(cx: &mut Cx, which: &str, user: Option<&str>) -> anyhow::Result<i3
     Ok(exit::DONE)
 }
 
+/// The ports sshd answers on: its listeners (`ss`), what `sshd -T` says it is configured for, else 22. A port that is
+/// left out of the VPN-only rule stays public.
+fn sshd_ports(cx: &Cx, listening: &[ss::Listener]) -> Vec<u16> {
+    let mut ports: std::collections::BTreeSet<u16> = listening
+        .iter()
+        .filter(|l| l.process.as_deref().is_some_and(|p| p.contains("sshd")))
+        .map(|l| l.port)
+        .collect();
+    if let Some(o) = cx.query(Cmd::new("sshd").arg("-T")).filter(|o| o.ok()) {
+        ports.extend(
+            o.stdout
+                .lines()
+                .filter_map(|l| l.strip_prefix("port "))
+                .filter_map(|p| p.trim().parse::<u16>().ok()),
+        );
+    }
+    if ports.is_empty() {
+        ports.insert(22);
+    }
+    ports.into_iter().collect()
+}
+
+/// `22`, or `{ 22, 2222 }` for an nft rule.
+fn dport_set(ports: &[u16]) -> String {
+    match ports {
+        [one] => one.to_string(),
+        many => format!(
+            "{{ {} }}",
+            many.iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
 fn vpn_only(cx: &mut Cx, confirm: bool, off: bool) -> anyhow::Result<i32> {
     if off {
         fw::remove(cx, &SSH_VPN)?;
@@ -436,8 +472,9 @@ fn vpn_only(cx: &mut Cx, confirm: bool, off: bool) -> anyhow::Result<i32> {
         .query(Cmd::new("ss").args(["-H", "-ltnup"]))
         .map(|o| ss::parse_ss(&o.stdout))
         .unwrap_or_default();
+    let ports = sshd_ports(cx, &listening);
     let on_vpn = listening.iter().any(|l| {
-        l.port == 22
+        ports.contains(&l.port)
             && (l.addr == server.address.to_string() || l.addr == "0.0.0.0" || l.addr == "::")
     });
     if !on_vpn {
@@ -456,8 +493,9 @@ fn vpn_only(cx: &mut Cx, confirm: bool, off: bool) -> anyhow::Result<i32> {
         ));
     }
     crate::confirm_r!(cx, "Make SSH answer through the VPN only? You then have 5 minutes to confirm from a new session through the VPN.");
+    let dport = dport_set(&ports);
     let body = format!(
-        "  chain input {{\n    type filter hook input priority -90; policy accept;\n    ct state established,related accept\n    iifname \"lo\" accept\n    iifname \"{wg}\" tcp dport 22 accept\n    tcp dport 22 drop\n  }}\n",
+        "  chain input {{\n    type filter hook input priority -90; policy accept;\n    ct state established,related accept\n    iifname \"lo\" accept\n    iifname \"{wg}\" tcp dport {dport} accept\n    tcp dport {dport} drop\n  }}\n",
         wg = common::WG_IFACE
     );
     match fw::apply(
@@ -727,6 +765,52 @@ mod tests {
             .iter()
             .any(|c| c.contains("--on-active=5min") && c.ends_with("ssh vpn-only --off --yes")));
         assert!(has(&cx, "warn", "reopens by itself"));
+    }
+
+    #[test]
+    fn every_sshd_port_goes_behind_the_vpn_rule() {
+        let dump =
+            "SRV\tSP\t51820\toff\nPK1\t(none)\t1.2.3.4:5\t10.44.0.2/32\t1799999950\t1\t1\t25\n";
+        let (mut cx, d, _s) = cx_with(
+            FakeSys::new()
+                .on("wg show wg0 dump", Out::good(dump))
+                .on("wg show wg0", Out::good(""))
+                .on(
+                    "ss -H",
+                    Out::good(
+                        "tcp LISTEN 0 4096 0.0.0.0:2222 0.0.0.0:* users:((\"sshd\",pid=1,fd=3))\n",
+                    ),
+                )
+                .on(
+                    "sshd -T",
+                    Out::good("port 2222\nport 22\nlistenaddress 0.0.0.0\n"),
+                )
+                .on("nft list table", Out::with(1, "", "No such file")),
+        );
+        vpn_setup(&d);
+        cx.yes = true;
+        assert_eq!(
+            run(
+                Opts {
+                    cmd: Cmd2::VpnOnly {
+                        confirm: false,
+                        off: false
+                    }
+                },
+                &mut cx
+            ),
+            0,
+            "{:?}",
+            tags(&cx)
+        );
+        let f =
+            std::fs::read_to_string(d.path().join("etc/firstboot/nft/ssh-vpn-only.nft")).unwrap();
+        assert!(
+            f.contains("iifname \"wg0\" tcp dport { 22, 2222 } accept")
+                && f.contains("tcp dport { 22, 2222 } drop"),
+            "{f}"
+        );
+        assert_eq!(dport_set(&[22]), "22");
     }
 
     #[test]

@@ -6,7 +6,7 @@
   import { t } from '../../lib/i18n';
   import { ago, dayTime } from '../../lib/format';
   import { resource } from '../../lib/resource.svelte';
-  import { act, can, errorText, isAdvanced, reload, session, showToast } from '../../lib/store.svelte';
+  import { act, confirmFirst, can, errorText, isAdvanced, reload, session, showToast } from '../../lib/store.svelte';
 
   interface UserRow {
     name: string;
@@ -104,7 +104,7 @@
       <Boot state="ok" evidence={c.last_used_at ? t('acc.mcp_used', { ago: ago(c.last_used_at) }) : null}>
         <b class="font-medium">{c.name}</b> <em>· {c.scopes.map((s) => t('acc.scope.' + s)).join(', ')} · {t('acc.mcp_via', { via: c.via })}</em>
         {#snippet action()}
-          {#if owner}<button type="button" class="btn" aria-label={t('acc.mcp_revoke_label', { name: c.name })} onclick={() => act(() => api.post(`/system/mcp/${c.id}/revoke`))}>{t('acc.mcp_revoke')}</button>{/if}
+          {#if owner}<button type="button" class="btn" aria-label={t('acc.mcp_revoke_label', { name: c.name })} onclick={() => confirmFirst({ title: t('acc.mcp_revoke_title', { name: c.name }), text: t('acc.mcp_revoke_text', { name: c.name }), button: t('acc.mcp_revoke') }, () => void act(() => api.post(`/system/mcp/${c.id}/revoke`)))}>{t('acc.mcp_revoke')}</button>{/if}
         {/snippet}
       </Boot>
     {:else}

@@ -213,10 +213,13 @@ fn the_mcp_identity_gets_the_smaller_list() {
     );
     assert_eq!(code(&f.client(None, &["status"])), 0);
     assert_eq!(
-        code(&f.client(None, &["trust", "add", "192.0.2.7", "--yes"])),
+        code(&f.client(None, &["ban", "add", "192.0.2.7", "--for", "1h", "--yes"])),
         0
     );
     for argv in [
+        &["trust", "add", "192.0.2.7", "--yes"][..],
+        &["ban", "add", "192.0.2.0/24", "--for", "1h", "--yes"],
+        &["ban", "add", "192.0.2.7", "--yes"],
         &["vpn", "add", "Phone", "--reveal", "--yes"][..],
         &["vpn", "qr", "Phone"],
         &["block", "lists", "add", "oisd", "--yes"],

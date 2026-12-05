@@ -214,6 +214,11 @@ Options:
       --ignore-memory
           Deploy even if the memory left looks too small
 
+      --compose <->
+          Read the Compose file from standard input (`-`). Such a file is treated as untrusted: its public names and open ports are ignored, and --allow-unsafe does not apply
+
+          [possible values: -]
+
       --list
           List the catalogue and stop
 
@@ -860,7 +865,8 @@ Arguments:
 
 ```text
 Lists, adds and removes bans (CrowdSec decisions). A ban is refused when it would cut you or the server off: trusted
-addresses, the server's own addresses and the address you are connected from are never banned.
+addresses, the server's own addresses and the address you are connected from are never banned. Without a person at a terminal (the
+panel, MCP, a script, --json) the address you connect from is unknown, so a ban is a /24 (IPv4) or a /64 (IPv6) at most.
 
 Usage: firstboot ban [OPTIONS] <COMMAND>
 
@@ -1350,7 +1356,7 @@ scopes and an expiry; the token is shown once and only its hash is stored. Dange
 list and approve them with `firstboot mcp approvals`. Secrets are never sent to an assistant.
 
 Scopes: read (see the state), operate (restart an app, run a backup), deploy (deploy, update and roll back apps), network (VPN
-devices, allow or block websites), security (trusted and banned addresses), admin (everything above, plus component updates).
+devices, allow or block websites), security (ban a single address for up to 24 hours), admin (everything above, plus component updates).
 
 Usage: firstboot mcp [OPTIONS] <COMMAND>
 
@@ -1646,7 +1652,7 @@ Examples:
 
 ```text
 Every file FirstBoot changes is first saved once. `undo` puts back the most recently changed one (the file as it was before
-FirstBoot touched it, or removes it when FirstBoot created it) and reloads the service that reads it. Run it again to go further back.
+FirstBoot touched it, or removes it when FirstBoot created it) and reloads the service that reads it. Run it again to go further back. SSH, firewall, sudo and unit files (the server's hardening) are only put back with --yes.
 
 Usage: firstboot undo [OPTIONS]
 

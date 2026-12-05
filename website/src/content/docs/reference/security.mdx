@@ -81,7 +81,8 @@ Exceptions are a ban exemption, never an access rule:
 - The model is `/etc/firstboot/exceptions.json`. It holds the VPN subnet, loopback, the host's own addresses, the provider's metadata address and the address you connect from.
 - Exceptions are applied to CrowdSec's allowlist `firstboot` (`cscli allowlists`). An early `accept` in another nftables table cannot protect an address from the bouncer, because the bouncer's chain drops later (ADR 0001).
 - The firewall accepts early only the VPN subnet, and only from `wg0`.
-- `firstboot trust add` never accepts a network wider than a /16 (IPv4) or /48 (IPv6) and keeps at most 64 entries. `firstboot ban add` refuses to ban a trusted address, the server's own addresses or the address you are connected from.
+- `firstboot trust add` never accepts a network wider than a /16 (IPv4) or /48 (IPv6) and keeps at most 64 entries; without a person at a terminal (the panel, MCP, a script, `--json`) both `trust add` and `ban add` stop at a /24 (IPv4) or a /64 (IPv6), because the address you connect from is unknown there. The MCP endpoint cannot trust an address, and can only ban one address for 24 hours at most. `firstboot ban add` refuses to ban a trusted address, the server's own addresses or the address you are connected from.
+- `firstboot undo` puts back the file FirstBoot changed last. Files of the server's hardening (SSH, firewall, sudo, units) need `--yes`. The panel's helper only lists (`undo --list`); it cannot run it.
 - FirstBoot never runs `cscli decisions delete --all`.
 
 The community list arrives some time after the install. The first pull is not immediate: in the measurements it came after about 28 minutes, and the engine's log announces a pull about every two hours.
@@ -107,11 +108,12 @@ Redaction runs in three places: `firstboot doctor --bundle` (keys, tokens, passw
 | Reachability | VPN address only; a source outside the VPN gets 403 from nginx. The panel refuses to listen on a public address. |
 | Password | argon2id with the library defaults (19 MiB, 2 passes), hashed one at a time |
 | Second factor | TOTP (RFC 6238) is mandatory. A code works once, and one step of clock drift is allowed. Eight recovery codes are stored as hashes. |
-| Lockout | 5 wrong attempts lock the account for 15 minutes, even for the right code. Unknown names lock too and cost a hash, so the answer does not reveal which names exist. |
-| Session | cookie `HttpOnly`, `SameSite=Strict`, `Secure` behind TLS; 8 hours idle, 7 days at most; only a SHA-256 of the token is stored |
+| Lockout | 5 wrong attempts lock the account for 15 minutes, even for the right code. Unknown names lock too and cost a hash, so the answer does not reveal which names exist. Attempts are also counted per source address: 10 wrong ones shut that address out for an hour, so one peer on the VPN cannot keep the owner locked out. |
+| Session | cookie `HttpOnly`, `SameSite=Strict`, `Secure` behind TLS; 8 hours idle, 7 days at most; only a SHA-256 of the token is stored. A password or role change signs out the other sessions. |
+| Host | a request must be addressed to a name the panel serves (the VPN address, the panel's name, loopback), or it gets 421 before anything else runs: DNS rebinding finds no way in |
 | CSRF | every change must carry an `Origin` (or `Sec-Fetch-Site: same-origin`) that matches the host, or it is refused and logged |
 | Content security | a policy without inline scripts or styles, `frame-ancestors 'none'`, no third-party requests |
-| Roles | owner (everything); deployer (deploys, updates, rolls back and reads logs of the apps it was granted); viewer (reads). Users and the audit log are owner-only. The last owner cannot be removed. |
+| Roles | owner (everything); deployer (deploys from the catalogue or an image, updates, rolls back and reads the logs of the apps it was granted, and cannot make an app public, name a domain or paste a compose file); viewer (reads). Users and the audit log are owner-only. The last owner cannot be removed. |
 | Audit | `audit.log`, mode `0600`: sign-ins, changes and refusals |
 
 Every argument is checked against a strict schema before it reaches a backend. Nothing from the browser becomes a shell string.
@@ -121,13 +123,15 @@ Every argument is checked against a strict schema before it reaches a backend. N
 The MCP endpoint is the one public administrative door. It exists only if you gave FirstBoot a domain, and it starts switched off: `firstboot mcp enable` turns it on. A local endpoint on the panel's VPN listener, for static tokens made with `firstboot mcp grant`, is not public.
 
 - **Network.** The vhost has its own server block, TLS 1.3 only, a rate limit of 30 requests a minute per address and a 64 KiB body limit. `/mcp` can be limited to the vendors' published address ranges, refreshed daily. The authorize page is not limited by address, because a person's browser comes from anywhere.
-- **OAuth 2.1.** Access tokens are short-lived (10 minutes) JWTs signed with Ed25519 and bound to the exact endpoint URL. Authorization codes use PKCE (S256). Refresh tokens rotate and reuse is detected. Redirect URIs are limited to ChatGPT, Claude and, if you allow it, loopback addresses. Client metadata documents are fetched with an SSRF guard (HTTPS, port 443, listed hosts, public addresses only, no redirects).
-- **Sign-in.** The owner signs in on the consent page with the panel password and a TOTP code, and picks the scopes. A role caps the scopes.
+- **OAuth 2.1.** Access tokens are short-lived (10 minutes) JWTs signed with Ed25519 and bound to the exact endpoint URL. Authorization codes use PKCE (S256). Refresh tokens rotate and reuse is detected. Redirect URIs are limited to ChatGPT's stable address, Claude, exact addresses you list and, if you allow it, loopback addresses. Registration is limited per address and over all addresses together, and a registration still in progress is never dropped to make room. Client metadata documents are fetched with an SSRF guard (HTTPS, port 443, listed hosts, public addresses only, no redirects).
+- **Sign-in.** The owner signs in on the consent page with the panel password and a TOTP code, and picks the scopes. The page shows the full return address, the client ID and its age, and asks the owner to confirm that they started the connection (a stranger can start a connection from their own assistant and send the owner the link: the page is the only defence, and it still depends on the owner reading it). A role caps the scopes. Wrong codes lock the user with growing waits (5 minutes, 30 minutes, 2 hours, 6 hours), shared with `approvals approve` through `auth-state.json` in the state directory, which also remembers the last code used, so a code is good once in every process. An hourly ceiling over all users closes sign-in when it is exceeded. A lock writes an `alert` line.
+- **Grants follow the user.** The user is looked up in `users.json` again on every request and every refresh (a cached read). A grant is revoked when its user is missing or disabled, has a lower role than the grant, or has new credentials. If `users.json` cannot be read, requests are refused (503) and nothing is revoked.
+- **Client address.** `X-Real-IP` is believed only from the reverse proxy: any peer of the Unix socket, or a TCP peer listed with `--trusted-proxy` (loopback by default). `--no-proxy-headers` ignores the header altogether. The default start line uses the Unix socket, which only the proxy's group can open.
 - **Scopes and roles.** Every tool needs a scope (`read`, `operate`, `deploy`, `network`, `security`, `admin`). Tools a client may not use are not listed.
 - **Approvals.** Tools that change access, the firewall, exceptions or components, and a deploy to a public name, stop with `approval_required`. The owner approves one exact call with a second factor. An approval works once, expires after 15 minutes and is tied to the tool, the arguments and the grant.
 - **Safe commands.** Each tool maps to one fixed command with validated arguments. No tool runs a shell, reads a file, passes `--reveal` or sends a secret.
 - **Panic button.** `firstboot mcp disable` (and `lockdown`) answer 503 to everything at once, OAuth included. On a public endpoint the server also switches itself off when it denies 60 requests in a minute.
-- **Audit.** `/var/lib/firstboot-mcp/audit.jsonl` records every call, with redacted arguments, rotated at 10 MB.
+- **Audit.** `/var/lib/firstboot-mcp/audit.jsonl` records every call, with redacted arguments, rotated at 10 MB with four older files kept. Events caused by unauthenticated requests go to `audit-public.jsonl` instead, rate-limited per address. User names that are not users are logged as a short hash. The files are opened without following symbolic links.
 
 The tool list, scopes and limits are on [MCP tools and safety](/FirstBoot/reference/mcp/).
 

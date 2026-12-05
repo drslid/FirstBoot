@@ -99,7 +99,10 @@ impl Env {
         .unwrap();
         let backend = Arc::new(FakeBackend::new());
         let fetcher = Arc::new(FakeFetcher::default());
-        let users = Arc::new(FileUserStore::new(&cfg.users_file));
+        let users = Arc::new(FileUserStore::with_state_dir(
+            &cfg.users_file,
+            &cfg.state_dir,
+        ));
         let st = build_state(cfg, backend.clone(), users, fetcher.clone()).unwrap();
         let app = http::router(st.clone());
         tokio::spawn(async move {
@@ -149,6 +152,33 @@ impl Env {
 
     pub fn url(&self, path: &str) -> String {
         format!("{}{}", self.base, path)
+    }
+
+    /// Change a user in `users.json` the way the panel would (role, disabled, new password or secret).
+    pub fn edit_user(&self, username: &str, f: impl FnOnce(&mut Value)) {
+        let path = &self.st.cfg.users_file;
+        let mut file: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let user = file["users"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|u| u["username"] == username)
+            .unwrap();
+        f(user);
+        // A file changes its time stamp, not only its content, as the cache of users keys on both.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::fs::write(path, file.to_string()).unwrap();
+    }
+
+    pub fn remove_user(&self, username: &str) {
+        let path = &self.st.cfg.users_file;
+        let mut file: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        file["users"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|u| u["username"] != username);
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::fs::write(path, file.to_string()).unwrap();
     }
 
     pub async fn get_json(&self, path: &str) -> (StatusCode, Value) {
@@ -211,6 +241,7 @@ impl Env {
             ("password", password.into()),
             ("totp", c.totp.clone()),
             ("action", action.into()),
+            ("confirm", "yes".into()),
         ];
         for s in scopes {
             form.push(("scope", (*s).into()));
@@ -390,10 +421,19 @@ pub fn extract_req(html: &str) -> String {
     html[i..i + html[i..].find('"').unwrap()].to_string()
 }
 
+/// Both audit files: what signed-in owners and tokens did, and what anonymous requests caused.
 pub fn audit_lines(env: &Env) -> Vec<Value> {
-    std::fs::read_to_string(env.st.cfg.audit_file())
-        .unwrap_or_default()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect()
+    [
+        env.st.cfg.audit_file(),
+        env.st.audit.public_file().to_path_buf(),
+    ]
+    .iter()
+    .flat_map(|p| {
+        std::fs::read_to_string(p)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect::<Vec<Value>>()
+    })
+    .collect()
 }

@@ -190,9 +190,49 @@ pub fn confirm_mode(ctx: &Ctx) -> Confirm {
 }
 
 /// True when the journal shows a successful key login of `user` (sshd's own line).
+///
+/// The line must BEGIN with sshd's message (after an optional `sshd[pid]: ` tag): `Accepted publickey for <user> from
+/// <address> port <n> ssh2...`. A name chosen by an unauthenticated client shows up in lines such as `Invalid user
+/// <name> from ...`; matching the text anywhere in a line would let `<name>` carry a forged login and disarm the timer.
 pub fn login_seen(journal: &str, user: &str) -> bool {
+    if user.is_empty() || user.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
     let needle = format!("Accepted publickey for {user} from ");
-    journal.lines().any(|l| l.contains(&needle))
+    journal.lines().any(|l| {
+        message_after_tag(l)
+            .strip_prefix(&needle)
+            .is_some_and(accepted_tail_is_sshd)
+    })
+}
+
+/// The message of a journal line: the line itself (`-o cat`), or what follows a leading `sshd[pid]: `.
+fn message_after_tag(line: &str) -> &str {
+    for tag in ["sshd-session[", "sshd["] {
+        if let Some((pid, msg)) = line
+            .strip_prefix(tag)
+            .and_then(|rest| rest.split_once("]: "))
+        {
+            if !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) {
+                return msg;
+            }
+        }
+    }
+    line
+}
+
+/// What follows `from ` in a real acceptance: `<ip address> port <number> ssh2` and the key details.
+fn accepted_tail_is_sshd(tail: &str) -> bool {
+    let mut parts = tail.split(' ');
+    let (Some(addr), Some("port"), Some(port), Some(proto)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    addr.parse::<std::net::IpAddr>().is_ok()
+        && !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && proto.starts_with("ssh2")
 }
 
 /// Waits for the second connection. `Ok(true)` when it came, `Ok(false)` when time ran out or the switch fired.
@@ -302,6 +342,41 @@ mod tests {
         assert!(!login_seen(
             "Accepted password for ubuntu from 1.1.1.1",
             "ubuntu"
+        ));
+        assert!(login_seen(
+            "sshd[812]: Accepted publickey for ubuntu from 2001:db8::7 port 51000 ssh2: ED25519 SHA256:abc",
+            "ubuntu"
+        ));
+        assert!(login_seen(
+            "sshd-session[812]: Accepted publickey for ubuntu from 10.0.0.2 port 22 ssh2",
+            "ubuntu"
+        ));
+    }
+
+    #[test]
+    fn a_name_chosen_by_an_attacker_cannot_fake_a_login() {
+        for spoof in [
+            "Invalid user x Accepted publickey for admin from 1.2.3.4 port 22 ssh2 from 9.9.9.9 port 5555",
+            "Connection closed by invalid user Accepted publickey for admin from 1.2.3.4 port 22 ssh2 9.9.9.9 port 5555 [preauth]",
+            "Failed password for invalid user Accepted publickey for admin from 1.2.3.4 port 22 ssh2 from 9.9.9.9 port 1 ssh2",
+            "Invalid user sshd[1]: Accepted publickey for admin from 1.2.3.4 port 22 ssh2 from 9.9.9.9",
+            "sshd[1]: Invalid user sshd[2]: Accepted publickey for admin from 1.2.3.4 port 22 ssh2",
+            "Dec  5 10:00:00 host sshd[1]: Invalid user x sshd[2]: Accepted publickey for admin from 1.2.3.4 port 22 ssh2",
+            " Accepted publickey for admin from 1.2.3.4 port 22 ssh2",
+            "Accepted publickey for admin from not-an-address port 22 ssh2",
+            "Accepted publickey for admin from 1.2.3.4 port 22",
+            "Accepted publickey for admin from 1.2.3.4 port 2x2 ssh2",
+        ] {
+            assert!(!login_seen(spoof, "admin"), "must not match: {spoof}");
+        }
+        // a user name with a space can never be confirmed by a line that merely contains it
+        assert!(!login_seen(
+            "Accepted publickey for evil from 1.2.3.4 port 22 ssh2",
+            "evil from 1.2.3.4 port 22 ssh2: x Accepted publickey for evil"
+        ));
+        assert!(!login_seen(
+            "Accepted publickey for  from 1.2.3.4 port 22 ssh2",
+            ""
         ));
     }
 

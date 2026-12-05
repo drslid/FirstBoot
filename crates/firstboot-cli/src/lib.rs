@@ -7,6 +7,7 @@ pub mod api;
 pub mod catalogue;
 pub mod cli;
 pub mod cmd;
+pub mod compose_policy;
 pub mod cx;
 pub mod redact;
 pub mod stack;

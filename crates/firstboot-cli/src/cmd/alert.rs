@@ -372,7 +372,7 @@ fn set(cx: &mut Cx, mut cfg: Config, ch: SetCmd) -> Result<i32> {
                     );
                     return Ok(exit::USAGE);
                 }
-                (None, true) => (format!("firstboot-{}", util::random_hex(12)), true),
+                (None, true) => (format!("firstboot-{}", util::random_hex(12)?), true),
                 (None, false) => {
                     cx.emit(
                         Tag::Fail,

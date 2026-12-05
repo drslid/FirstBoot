@@ -100,21 +100,25 @@ Then:
    | `operate` | Restart an app. Run a backup now. |
    | `deploy` | Deploy, update and roll back apps. Includes `operate`. |
    | `network` | Add and remove VPN devices. Allow or block websites. |
-   | `security` | Trust or ban an address. |
+   | `security` | Ban one address for up to 24 hours. |
    | `admin` | Everything above, and update FirstBoot's components. |
 
-2. Under **Sign in**, type your FirstBoot **user name**, your **password** and the **6-digit code** from your authenticator app.
-3. Click **Allow**. The page sends you back to ChatGPT or Claude, which is now connected.
+2. Read the facts at the top of the page: the **address it sends you back to** (the whole address, not only the host name), the **client ID**, when the app **registered** and whether you approved it before. The name the app shows is chosen by the app and nobody checks it.
+3. Tick **I started this connection myself, just now, and I recognise the address above.** Allow it only if you did start it, for example by adding FirstBoot as a connector in ChatGPT or Claude a moment ago. If someone sent you the link, or you clicked nothing, press **Deny**: a stranger could have started it from their own assistant, and the page would look the same. The box is asked every time, also for an app you approved before, because an app that registers with the same name gets the same client ID.
+4. Under **Sign in**, type your FirstBoot **user name**, your **password** and the **6-digit code** from your authenticator app.
+5. Click **Allow**. The page sends you back to ChatGPT or Claude, which is now connected.
 
 Click **Deny** to stop without signing in. The assistant gets nothing.
 
 Your role limits the boxes. A *viewer* only ever gets `read`. A *deployer* gets at most `read`, `operate` and `deploy`, and only sees app tools. The owner can get everything.
 
-If the page says "Sign-in failed", check the name, the password and the code. A code works once: wait for the next one if you just used it. After a few wrong tries the page makes you wait.
+If the page says "Sign-in failed", check the name, the password and the code. A code works once: wait for the next one if you just used it. Wrong tries are counted for each user across the sign-in page and `approvals approve`: after the 5th wrong try in a row the user is locked for 5 minutes, then 30 minutes, 2 hours and 6 hours for every further 5 wrong tries, and the right code is refused while it lasts. A good sign-in, or a day without tries, starts the count again. More than 60 failed tries in an hour, over all users, close sign-in for the rest of the hour. Each lock writes an `alert` line in the audit log and in the system journal (`journalctl -u firstboot-mcp`): watch for it.
+
+A connection follows the person who made it. The server looks at the user again on every request and every refresh: when the user is deleted, disabled, has a lower role than when they connected, or has a new password or authenticator secret, their connections are revoked for good and the assistant has to be connected again.
 
 ## Approvals: what happens with dangerous actions
 
-Some actions never run on the assistant's word alone. These are: adding or removing a VPN device, allowing a website, trusting or banning an address, applying updates, and deploying to a public domain name.
+Some actions never run on the assistant's word alone. These are: adding or removing a VPN device, allowing a website, banning an address (one address, for at most 24 hours: an assistant can neither trust an address nor ban a range), applying updates, and deploying to a public domain name.
 
 When the assistant asks for one of them, it gets this answer: **`approval_required`**, with a code like `apr_Zk3b9QwX1mLp4Rt8`. **Nothing has happened yet.** The assistant will tell you.
 
@@ -126,7 +130,7 @@ sudo firstboot mcp approvals show apr_Zk3b9QwX1mLp4Rt8
 sudo firstboot mcp approvals approve apr_Zk3b9QwX1mLp4Rt8 --user owner --code 123456
 ```
 
-`--user` is your panel user name (an owner). The code is the 6-digit code from your authenticator app. To refuse, use `deny` instead of `approve`. After you approve, ask the assistant to "try again". It repeats the same call with the approval code, and it runs once. A new action needs a new approval. An approval ends after 15 minutes.
+`--user` is your panel user name (an owner). The code is the 6-digit code from your authenticator app. Leave `--code` out to type it when the command asks, or pipe it in: a code on the command line shows in `ps` and in your shell history for as long as it is valid. The command uses the same lockout and the same "a code works once" rule as the sign-in page, so a code you just used there is refused here. To refuse, use `deny` instead of `approve`. After you approve, ask the assistant to "try again". It repeats the same call with the approval code, and it runs once. A new action needs a new approval. An approval ends after 15 minutes.
 
 The assistant cannot approve its own request. There is no tool for that.
 
@@ -144,7 +148,7 @@ sudo firstboot mcp enable          # switch it on again
 
 `disable` answers "temporarily unavailable" to everything until you switch it on again with `enable`. Existing connections work again after that, unless you revoked them. A [lockdown](/FirstBoot/operate/incidents/#lockdown-close-everything-now) does the same switch-off and `unlock` switches it back on. The panel shows the same connections under **System**, **Access**, with a **Revoke** button.
 
-Every call is written to a log you can read: `/var/lib/firstboot-mcp/audit.jsonl`. It has who called what and the result. It never has passwords, keys or tokens.
+Every call is written to a log you can read: `/var/lib/firstboot-mcp/audit.jsonl`. It has who called what and the result. It never has passwords, keys or tokens. Four older files are kept (`audit.jsonl.1` to `.4`, 10 MB each). What strangers cause (bad tokens, failed sign-ins, refused requests, registrations) goes to a separate `audit-public.jsonl` (2 MB, two files), once a minute per address and kind of event, so that no amount of junk traffic pushes your own log out. An `alert` line in `audit.jsonl` means a sign-in lock or a closed sign-in.
 
 The tools, scopes and limits are listed in [MCP tools and safety](/FirstBoot/reference/mcp/).
 
@@ -168,7 +172,7 @@ The tools, scopes and limits are listed in [MCP tools and safety](/FirstBoot/ref
 
 Addresses the sign-in page accepts as the "return to" place:
 
-- ChatGPT: `https://chatgpt.com/connector_platform_oauth_redirect` and `https://chatgpt.com/connector/oauth/<id>`
+- ChatGPT: `https://chatgpt.com/connector_platform_oauth_redirect`. The per-connector form `https://chatgpt.com/connector/oauth/<id>` is **off**: every ChatGPT user has such an address, so it says nothing about who is connecting. If your ChatGPT shows you one and the stable address does not work, copy the exact address it shows and add it to the server's start line with `--redirect-uri <address>` (or, less safe, allow every id with `--allow-chatgpt-callback-ids`).
 - Claude: `https://claude.ai/api/mcp/auth_callback`
 - Claude Code on your own computer (only if you turn it on): `http://localhost/callback` and `http://127.0.0.1/callback`
 
@@ -190,15 +194,15 @@ The file `crates/firstboot-mcp/README-files.md` lists the files, the options and
 
 ### Only let the assistants' servers in (IP allowlist)
 
-OpenAI and Anthropic call from known address ranges. The installer already refuses everyone else on `/mcp`: its nginx block includes `/etc/firstboot/mcp/run/allow.conf`, and the list starts as `deny all;` until the first fetch. A timer (`firstboot-mcp-allowlist.timer`) refreshes it every day. To fetch it by hand:
+OpenAI and Anthropic call from known address ranges. The installer already refuses everyone else on `/mcp`: its nginx block includes `/etc/firstboot/mcp/allow.root.conf`, a file only root can write, and the list starts as `deny all;` until the first fetch. A timer (`firstboot-mcp-allowlist.timer`) refreshes it every day: the `firstboot-mcp` user writes a candidate, root checks it line by line (only `allow <address>;` and a last `deny all;`) and installs it. To refresh it by hand:
 
 ```bash
-sudo firstboot-mcp --config-dir /etc/firstboot/mcp/run --state-dir /var/lib/firstboot-mcp allowlist --fetch --nginx
+sudo systemctl start firstboot-mcp-allowlist.service
 ```
 
 - OpenAI publishes its list at `https://openai.com/chatgpt-connectors.json`. It changes, so it must be fetched **once a day** (the timer does this).
 - Anthropic publishes two ranges on a web page, `160.79.104.0/21` and `153.61.208.0/20`. They are built in.
-- `--nginx` writes `allow.conf`, an nginx include that ends with `deny all;`. Without it, the command writes `allow.nft`, which fills the nftables sets `mcp_allow` and `mcp_allow6` of FirstBoot's own table; use that only when the whole public port 443 belongs to the MCP name.
+- With `--nginx` the command writes an nginx include that ends with `deny all;` (the installer's unit passes `--out /var/lib/firstboot-mcp/allow.candidate.conf`; a file written elsewhere is not read by nginx). Without it, the command writes `allow.nft`, which fills the nftables sets `mcp_allow` and `mcp_allow6` of FirstBoot's own table; FirstBoot does not load it. Use that only when the whole public port 443 belongs to the MCP name.
 - The command refuses a list that looks broken (too short, a range that is too wide, a private address), and keeps the old file.
 - The list is **not** in front of `/authorize`. That page is opened by **your browser**, not by the assistants' servers, and the installer's nginx block already leaves it out. Only another client than ChatGPT or Claude needs an extra range (`--extra <address>/32`), or the answer `mcp_allow_any` set to `true`.
 

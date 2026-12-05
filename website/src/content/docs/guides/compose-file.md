@@ -16,7 +16,7 @@ FirstBoot reads the file and tells you what it found:
 
 - which service should be public, and on which port (you choose);
 - ports the file publishes on the server (it refuses to expose them; it will use the proxy instead);
-- anything dangerous (`privileged`, the Docker socket, `network_mode: host`): it asks you first, or refuses.
+- anything that reaches the host (`privileged`, the Docker socket, `network_mode: host`, mounts outside the app folder, extra capabilities, devices) or that FirstBoot does not know: it refuses, naming the key. See the [safety analysis](../../reference/stack-yml/#safety-analysis).
 
 Pick the public service and its port, then press **Deploy**.
 

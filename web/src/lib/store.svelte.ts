@@ -15,6 +15,8 @@ export const ui = $state({
   /** Bumped after a change so every open screen reloads. */
   version: 0,
   undo: null as (UndoOffer & { key: number }) | null,
+  /** A change that cannot be undone waits here until the person says yes. */
+  confirm: null as { title: string; text: string; button: string; run: () => void } | null,
   toast: null as { key: number; text: string } | null,
   palette: false,
   theme: ((): 'system' | 'night' | 'day' => {
@@ -97,6 +99,11 @@ export function errorText(e: unknown): string {
     return e.message || t('error.generic');
   }
   return t('error.generic');
+}
+
+/** Ask first, then run a change that has no Undo. */
+export function confirmFirst(c: { title: string; text: string; button: string }, run: () => void) {
+  ui.confirm = { ...c, run };
 }
 
 /** Run a change. The result may carry an Undo offer; an error becomes a message. */

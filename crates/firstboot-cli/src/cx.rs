@@ -215,6 +215,22 @@ impl Cx {
         self.write(abs, &text, mode)
     }
 
+    /// Like `write`, for a file in a folder that a service user can write: the owner (`user:group`) is set on the open
+    /// file and a link planted at the target is replaced, never followed.
+    pub fn write_owned(
+        &mut self,
+        abs: &str,
+        content: &str,
+        mode: u32,
+        owner: &str,
+    ) -> Result<bool> {
+        let changed = self.ctx.write_file_owned(abs, content, mode, owner)?;
+        if self.ctx.dry_run && changed {
+            self.line(Tag::Skip, &format!("would write {abs}"), None);
+        }
+        Ok(changed)
+    }
+
     pub fn exists(&self, abs: &str) -> bool {
         self.path(abs).exists()
     }

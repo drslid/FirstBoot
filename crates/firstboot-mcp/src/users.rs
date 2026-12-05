@@ -22,9 +22,9 @@
 //!
 //! A user without a `totp_secret` cannot sign in here: the second factor is mandatory.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use argon2::password_hash::{PasswordHash, PasswordVerifier, SaltString};
 use argon2::{Algorithm, Argon2, Params, PasswordHasher, Version};
@@ -32,6 +32,7 @@ use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use sha1::Sha1;
 
+use crate::authguard::AuthGuard;
 use crate::config::Role;
 use crate::util;
 
@@ -39,6 +40,17 @@ use crate::util;
 pub struct VerifiedUser {
     pub username: String,
     pub role: Role,
+    /// Changes when the password or the authenticator secret changes ([`UserStatus::cred_version`]).
+    pub cred_version: String,
+}
+
+/// What `users.json` says about a user right now. A user who is missing or disabled has no status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserStatus {
+    pub role: Role,
+    /// A fingerprint of the password hash and the authenticator secret. A grant made under one
+    /// version stops working when the user's credentials are reset.
+    pub cred_version: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -48,6 +60,9 @@ pub enum AuthError {
     Invalid,
     #[error("the user store is unavailable")]
     Unavailable,
+    /// Too many failed attempts: nothing is checked until `retry_after` seconds have passed.
+    #[error("too many failed attempts")]
+    Locked { retry_after: u64 },
 }
 
 /// Verifies a password and a TOTP code in one step.
@@ -62,6 +77,10 @@ pub trait UserStore: Send + Sync {
 
     /// Second factor only, for a person already signed in on the panel (approvals).
     fn verify_totp(&self, username: &str, totp: &str, now: u64) -> Result<VerifiedUser, AuthError>;
+
+    /// The user as `users.json` has it now: `Ok(None)` when missing or disabled. Used to re-check
+    /// the person behind a grant on every use; `Err` when the file cannot be read.
+    fn lookup(&self, username: &str) -> Result<Option<UserStatus>, AuthError>;
 }
 
 #[derive(Debug, Deserialize)]
@@ -81,23 +100,85 @@ struct UserEntry {
     disabled: bool,
 }
 
-/// Reads `users.json` on every call, so a password change on the panel is effective at once.
+impl UserEntry {
+    fn cred_version(&self) -> String {
+        let secret = self.totp_secret.as_deref().unwrap_or("");
+        let h = util::sha256_hex(format!("{}\0{secret}", self.password_hash).as_bytes());
+        h[..16].to_string()
+    }
+}
+
+type Stamp = (SystemTime, u64, u64);
+
+struct Cached {
+    stamp: Stamp,
+    read_at: Instant,
+    file: Arc<UsersFile>,
+}
+
+/// A cached copy is used while the file's modification time, size and inode are unchanged, and for
+/// at most this long (a clock with a coarse resolution could hide a quick rewrite).
+const MAX_AGE: Duration = Duration::from_secs(2);
+
+fn stamp_of(path: &Path) -> Option<Stamp> {
+    let m = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        m.ino()
+    };
+    #[cfg(not(unix))]
+    let ino = 0;
+    Some((m.modified().ok()?, m.len(), ino))
+}
+
+/// Reads `users.json` when it changes, so a password change on the panel is effective at once.
+/// Attempts are counted by an [`AuthGuard`] that lives in the state directory when there is one.
 pub struct FileUserStore {
     path: PathBuf,
-    last_step: Mutex<HashMap<String, u64>>,
+    guard: AuthGuard,
+    cache: Mutex<Option<Cached>>,
 }
 
 impl FileUserStore {
+    /// Failures and used codes are remembered in this process only.
     pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self::build(path.into(), AuthGuard::new(None))
+    }
+
+    /// Failures and used codes are kept in `<state_dir>/auth-state.json`, shared with every other
+    /// process that uses the same directory.
+    pub fn with_state_dir(path: impl Into<PathBuf>, state_dir: &Path) -> Self {
+        Self::build(path.into(), AuthGuard::new(Some(state_dir)))
+    }
+
+    fn build(path: PathBuf, guard: AuthGuard) -> Self {
         Self {
-            path: path.into(),
-            last_step: Mutex::new(HashMap::new()),
+            path,
+            guard,
+            cache: Mutex::new(None),
         }
     }
 
-    fn load(&self) -> Result<UsersFile, AuthError> {
+    fn load(&self) -> Result<Arc<UsersFile>, AuthError> {
+        let mut c = self.cache.lock().unwrap();
+        let stamp = stamp_of(&self.path);
+        if let (Some(cached), Some(stamp)) = (c.as_ref(), stamp) {
+            if cached.stamp == stamp && cached.read_at.elapsed() < MAX_AGE {
+                return Ok(cached.file.clone());
+            }
+        }
+        *c = None;
+        let stamp = stamp.ok_or(AuthError::Unavailable)?;
         let raw = std::fs::read(&self.path).map_err(|_| AuthError::Unavailable)?;
-        serde_json::from_slice(&raw).map_err(|_| AuthError::Unavailable)
+        let file: Arc<UsersFile> =
+            Arc::new(serde_json::from_slice(&raw).map_err(|_| AuthError::Unavailable)?);
+        *c = Some(Cached {
+            stamp,
+            read_at: Instant::now(),
+            file: file.clone(),
+        });
+        Ok(file)
     }
 }
 
@@ -108,6 +189,7 @@ fn dummy_hash() -> &'static str {
 }
 
 impl FileUserStore {
+    /// The second factor of a user whose attempt was already counted by the guard.
     fn check_totp(
         &self,
         user: &UserEntry,
@@ -120,15 +202,14 @@ impl FileUserStore {
         let Some(step) = totp_match(&secret, totp, now) else {
             return Err(AuthError::Invalid);
         };
-        // A code is good once: refuse the same or an earlier time step.
-        let mut last = self.last_step.lock().unwrap();
-        if last.get(&user.username).is_some_and(|prev| *prev >= step) {
+        // A code is good once, in every process: refuse the same or an earlier time step.
+        if !self.guard.succeeded(&user.username, step)? {
             return Err(AuthError::Invalid);
         }
-        last.insert(user.username.clone(), step);
         Ok(VerifiedUser {
             username: user.username.clone(),
             role: user.role,
+            cred_version: user.cred_version(),
         })
     }
 }
@@ -146,6 +227,7 @@ impl UserStore for FileUserStore {
             .users
             .iter()
             .find(|u| u.username == username && !u.disabled);
+        self.guard.begin(username, user.is_some(), now)?;
         let hash = user
             .map(|u| u.password_hash.as_str())
             .unwrap_or_else(|| dummy_hash());
@@ -158,14 +240,27 @@ impl UserStore for FileUserStore {
 
     fn verify_totp(&self, username: &str, totp: &str, now: u64) -> Result<VerifiedUser, AuthError> {
         let file = self.load()?;
-        match file
+        let user = file
             .users
             .iter()
-            .find(|u| u.username == username && !u.disabled)
-        {
+            .find(|u| u.username == username && !u.disabled);
+        self.guard.begin(username, user.is_some(), now)?;
+        match user {
             Some(user) => self.check_totp(user, totp, now),
             None => Err(AuthError::Invalid),
         }
+    }
+
+    fn lookup(&self, username: &str) -> Result<Option<UserStatus>, AuthError> {
+        let file = self.load()?;
+        Ok(file
+            .users
+            .iter()
+            .find(|u| u.username == username && !u.disabled)
+            .map(|u| UserStatus {
+                role: u.role,
+                cred_version: u.cred_version(),
+            }))
     }
 }
 
@@ -320,5 +415,65 @@ mod tests {
         assert!(s
             .verify("owner", "correct horse", &code, 1_111_111_109)
             .is_err());
+    }
+
+    #[test]
+    fn lookup_follows_the_file_and_fingerprints_the_credentials() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store_with(d.path(), false);
+        let first = s.lookup("owner").unwrap().unwrap();
+        assert_eq!(first.role, Role::Owner);
+        assert!(s.lookup("ghost").unwrap().is_none());
+        // Same size, new time: the cache is not trusted past its age, and a new inode or time is seen at once.
+        let p = d.path().join("users.json");
+        let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        v["users"][0]["password_hash"] = serde_json::json!(hash_password_cheap("other"));
+        std::thread::sleep(Duration::from_millis(25));
+        std::fs::write(&p, v.to_string()).unwrap();
+        let second = s.lookup("owner").unwrap().unwrap();
+        assert_ne!(first.cred_version, second.cred_version);
+        v["users"][0]["disabled"] = serde_json::json!(true);
+        std::thread::sleep(Duration::from_millis(25));
+        std::fs::write(&p, v.to_string()).unwrap();
+        assert!(s.lookup("owner").unwrap().is_none());
+        // A file that cannot be read is an error, never "no such user".
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(s.lookup("owner"), Err(AuthError::Unavailable));
+    }
+
+    #[test]
+    fn a_used_code_and_the_failures_are_shared_through_the_state_directory() {
+        let d = tempfile::tempdir().unwrap();
+        let state = d.path().join("state");
+        let (a, b) = {
+            let s = store_with(d.path(), false);
+            let path = d.path().join("users.json");
+            drop(s);
+            (
+                FileUserStore::with_state_dir(&path, &state),
+                FileUserStore::with_state_dir(&path, &state),
+            )
+        };
+        let now = 1_111_111_109;
+        let code = totp_code(b"12345678901234567890", now / 30);
+        // The consent page (one process) uses the code: the approval command (another) must not.
+        assert!(a.verify("owner", "correct horse", &code, now).is_ok());
+        assert_eq!(b.verify_totp("owner", &code, now), Err(AuthError::Invalid));
+        // Five wrong codes lock the user for every process, even for the right code.
+        let next = totp_code(b"12345678901234567890", now / 30 + 1);
+        for _ in 0..4 {
+            assert_eq!(
+                b.verify_totp("owner", "000000", now),
+                Err(AuthError::Invalid)
+            );
+        }
+        assert!(matches!(
+            a.verify("owner", "correct horse", &next, now),
+            Err(AuthError::Locked { .. })
+        ));
+        assert!(matches!(
+            b.verify_totp("owner", &next, now),
+            Err(AuthError::Locked { .. })
+        ));
     }
 }

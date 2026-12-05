@@ -2,8 +2,9 @@
 //!
 //! Only the assistants FirstBoot is made for are accepted, whatever a client asks for:
 //!
-//! * ChatGPT: `https://chatgpt.com/connector_platform_oauth_redirect`, and the per-connector form
-//!   `https://chatgpt.com/connector/oauth/{callback_id}`.
+//! * ChatGPT: `https://chatgpt.com/connector_platform_oauth_redirect` (the stable address, usable because
+//!   this server returns `iss`). The per-connector form `https://chatgpt.com/connector/oauth/{callback_id}`
+//!   only with `--allow-chatgpt-callback-ids`, or as an exact address with `--redirect-uri`.
 //! * Claude: `https://claude.ai/api/mcp/auth_callback`.
 //! * Claude Code (optional): `http://localhost/callback`, `http://127.0.0.1/callback`
 //!   and `http://[::1]/callback`, with any port.
@@ -48,14 +49,23 @@ pub fn allowed(cfg: &Config, uri: &str) -> bool {
         return false;
     }
     match u.scheme() {
-        "https" => {
-            u.host_str() == Some("chatgpt.com")
-                && u.port().is_none()
-                && CALLBACK_ID.is_match(u.path())
-        }
+        "https" => cfg.allow_chatgpt_callback_ids && is_chatgpt_callback(&u),
         "http" => cfg.allow_loopback_redirects && is_loopback_host(&u) && u.path() == "/callback",
         _ => false,
     }
+}
+
+fn is_chatgpt_callback(u: &Url) -> bool {
+    u.scheme() == "https"
+        && u.host_str() == Some("chatgpt.com")
+        && u.port().is_none()
+        && CALLBACK_ID.is_match(u.path())
+}
+
+/// Is this ChatGPT's per-connector callback address (accepted only when the owner turned it on or
+/// listed that exact address)?
+pub fn is_chatgpt_callback_uri(uri: &str) -> bool {
+    Url::parse(uri).is_ok_and(|u| is_chatgpt_callback(&u))
 }
 
 /// Does the redirect URI of an authorization request match a registered one?
@@ -87,7 +97,28 @@ mod tests {
     fn cfg(loopback: bool) -> Config {
         let mut c = Config::new("https://mcp.example.com").unwrap();
         c.allow_loopback_redirects = loopback;
+        c.allow_chatgpt_callback_ids = true;
         c
+    }
+
+    #[test]
+    fn chatgpt_callback_ids_are_off_by_default() {
+        let c = Config::new("https://mcp.example.com").unwrap();
+        let id = "https://chatgpt.com/connector/oauth/AbC_123-x";
+        assert!(!allowed(&c, id));
+        assert!(allowed(
+            &c,
+            "https://chatgpt.com/connector_platform_oauth_redirect"
+        ));
+        assert!(is_chatgpt_callback_uri(id));
+        assert!(!is_chatgpt_callback_uri(
+            "https://chatgpt.com/connector/oauth/a/b"
+        ));
+        // The owner can still pin one exact address.
+        let mut c = c;
+        c.extra_redirect_uris.push(id.to_string());
+        assert!(allowed(&c, id));
+        assert!(!allowed(&c, "https://chatgpt.com/connector/oauth/other"));
     }
 
     #[test]

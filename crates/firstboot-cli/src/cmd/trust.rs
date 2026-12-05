@@ -50,16 +50,25 @@ enum Cmd2 {
 
 pub fn run(opts: Opts, cx: &mut Cx) -> i32 {
     cx.guard("trust", |cx| {
-        Ok(match opts.cmd {
-            Cmd2::List => list(cx)?,
-            Cmd2::Add {
-                address,
-                duration,
-                reason,
-                name,
-            } => add(cx, &address, duration.as_deref(), reason, name)?,
-            Cmd2::Remove { address } => remove(cx, &address)?,
-        })
+        let writes = !matches!(opts.cmd, Cmd2::List);
+        let body = |cx: &mut Cx| -> anyhow::Result<i32> {
+            Ok(match opts.cmd {
+                Cmd2::List => list(cx)?,
+                Cmd2::Add {
+                    address,
+                    duration,
+                    reason,
+                    name,
+                } => add(cx, &address, duration.as_deref(), reason, name)?,
+                Cmd2::Remove { address } => remove(cx, &address)?,
+            })
+        };
+        // exceptions.json is read, changed and written back: one process at a time
+        if writes {
+            common::locked(cx, "exceptions", body)?
+        } else {
+            body(cx)
+        }
     })
 }
 
@@ -199,6 +208,12 @@ fn add(
         return Ok(cx.refuse(
             &format!("{net} is too wide to trust"),
             "a trusted network is a /16 (IPv4) or a /48 (IPv6) at most",
+        ));
+    }
+    if common::unattended(cx) && common::too_wide_unattended(&net) {
+        return Ok(cx.refuse(
+            &format!("{net} is too wide to trust without a person at a terminal"),
+            "from the panel, MCP or a script a trusted network is a /24 (IPv4) or a /64 (IPv6) at most",
         ));
     }
     let expires = match duration {
@@ -381,6 +396,11 @@ mod tests {
     fn wide_networks_and_junk_are_refused() {
         let (mut cx, _d, _s) = cx_with(sys());
         assert_eq!(run(add_args("10.0.0.0/8", None), &mut cx), 4);
+        assert_eq!(
+            run(add_args("198.51.0.0/16", None), &mut cx),
+            4,
+            "wider than a /24 needs a person at a terminal"
+        );
         assert_eq!(run(add_args("not-an-ip", None), &mut cx), 2);
         assert_eq!(run(add_args("198.51.100.7", Some("soon")), &mut cx), 2);
     }

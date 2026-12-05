@@ -111,6 +111,23 @@ pub fn duration(s: &str) -> Result<String, Invalid> {
     }
 }
 
+/// A duration of at most 24 hours: `30m`, `12h`, `1d`.
+pub fn day_duration(s: &str) -> Result<String, Invalid> {
+    duration(s)?;
+    let (n, unit) = s.split_at(s.len() - 1);
+    let n: u64 = n.parse().map_err(|_| Invalid("bad duration".into()))?;
+    let secs = n * match unit {
+        "m" => 60,
+        "h" => 3600,
+        _ => 86_400,
+    };
+    if secs <= 86_400 {
+        Ok(s.to_string())
+    } else {
+        bad("at most 24 hours: 30m, 12h or 1d")
+    }
+}
+
 /// A human label (a device name): short, printable, never starting with a dash.
 pub fn label(s: &str) -> Result<String, Invalid> {
     if NAME_RE.is_match(s) {
@@ -120,19 +137,39 @@ pub fn label(s: &str) -> Result<String, Invalid> {
     }
 }
 
-/// Free text such as a reason: printable, bounded.
+/// Free text such as a reason: printable, bounded. The leading `-` is judged after trimming (a
+/// space in front must not hide it), and invisible or direction-changing characters are refused.
 pub fn text(s: &str, max: usize) -> Result<String, Invalid> {
     if s.chars().count() > max {
         return bad(format!("at most {max} characters"));
     }
-    if s.chars().any(|c| c.is_control()) || s.starts_with('-') {
-        return bad("no control characters, and it must not start with '-'");
+    let t = s.trim();
+    if s.chars().any(|c| c.is_control() || is_format_char(c)) || t.starts_with('-') {
+        return bad("no control or invisible characters, and it must not start with '-'");
     }
-    Ok(s.trim().to_string())
+    Ok(t.to_string())
+}
+
+/// Unicode characters that show nothing or change the direction of the text (bidirectional
+/// overrides, zero-width characters, the byte order mark): `char::is_control` does not cover them.
+pub fn is_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{061c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
 }
 
 /// A public IP address or CIDR. Loopback, private, link-local and unspecified addresses are refused
-/// because banning or trusting them is never what a remote assistant should do.
+/// because banning or trusting them is never what a remote assistant should do. The address is
+/// returned in its canonical written form, whatever the caller typed.
 pub fn public_address(s: &str) -> Result<String, Invalid> {
     let (addr, prefix) = match s.split_once('/') {
         Some((a, p)) => (a, Some(p)),
@@ -141,18 +178,40 @@ pub fn public_address(s: &str) -> Result<String, Invalid> {
     let ip: IpAddr = addr
         .parse()
         .map_err(|_| Invalid("not an IP address".into()))?;
+    let mut out = ip.to_string();
     if let Some(p) = prefix {
         let max = if ip.is_ipv4() { 32 } else { 128 };
+        if p.is_empty() || p.len() > 3 || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return bad("bad prefix length");
+        }
         let n: u8 = p.parse().map_err(|_| Invalid("bad prefix length".into()))?;
         let min = if ip.is_ipv4() { 16 } else { 32 };
         if n > max || n < min {
             return bad(format!("the prefix must be between /{min} and /{max}"));
         }
+        out = format!("{ip}/{n}");
     }
     if !crate::net::is_public_ip(ip) {
         return bad("this address is not a public internet address");
     }
-    Ok(s.to_string())
+    Ok(out)
+}
+
+/// One public address, with or without a `/32` or `/128` that says the same, returned without the
+/// prefix: what an assistant may ban. A wider range is refused.
+pub fn public_host(s: &str) -> Result<String, Invalid> {
+    let (addr, prefix) = match s.split_once('/') {
+        Some((a, p)) => (a, Some(p)),
+        None => (s, None),
+    };
+    let ip: IpAddr = addr
+        .parse()
+        .map_err(|_| Invalid("not an IP address".into()))?;
+    let full = if ip.is_ipv4() { "32" } else { "128" };
+    if prefix.is_some_and(|p| p != full) {
+        return bad("one address only, not a range");
+    }
+    public_address(&ip.to_string())
 }
 
 pub fn int_in(v: i64, min: i64, max: i64) -> Result<i64, Invalid> {
@@ -166,6 +225,62 @@ pub fn int_in(v: i64, min: i64, max: i64) -> Result<i64, Invalid> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn free_text_is_trimmed_before_the_dash_test_and_hides_nothing() {
+        assert_eq!(
+            text("  maintenance window ", 80).unwrap(),
+            "maintenance window"
+        );
+        for no in [
+            " --force",
+            "\t-x",
+            "-x",
+            "a\u{202e}b",
+            "a\u{200b}b",
+            "a\u{2066}b",
+            "a\u{feff}",
+            "a\nb",
+        ] {
+            assert!(text(no, 80).is_err(), "{no:?}");
+        }
+        assert_eq!(text("café, déjà vu", 80).unwrap(), "café, déjà vu");
+    }
+
+    #[test]
+    fn a_ban_is_one_address_for_at_most_a_day() {
+        assert_eq!(public_host("8.8.8.8").unwrap(), "8.8.8.8");
+        assert_eq!(public_host("8.8.8.8/32").unwrap(), "8.8.8.8");
+        assert_eq!(public_host("2A00:1450::1/128").unwrap(), "2a00:1450::1");
+        for no in ["8.8.8.0/24", "8.8.8.8/31", "10.0.0.1", "8.8.8.8/", "x"] {
+            assert!(public_host(no).is_err(), "{no:?}");
+        }
+        for ok in ["30m", "90m", "12h", "24h", "1d", "1440m"] {
+            assert!(day_duration(ok).is_ok(), "{ok}");
+        }
+        for no in ["2d", "25h", "1441m", "7d", "0h", "", "1w", "9999d"] {
+            assert!(day_duration(no).is_err(), "{no:?}");
+        }
+    }
+
+    #[test]
+    fn addresses_are_written_back_in_canonical_form() {
+        assert_eq!(public_address("8.8.8.8").unwrap(), "8.8.8.8");
+        assert_eq!(public_address("8.8.8.0/24").unwrap(), "8.8.8.0/24");
+        assert_eq!(
+            public_address("2A00:1450:4007::0/48").unwrap(),
+            "2a00:1450:4007::/48"
+        );
+        for no in [
+            "8.8.8.0/+24",
+            "8.8.8.0/",
+            "8.8.8.0/024x",
+            "8.8.8.0/ 24",
+            "8.8.8.0/-1",
+        ] {
+            assert!(public_address(no).is_err(), "{no:?}");
+        }
+    }
 
     #[test]
     fn app_names() {

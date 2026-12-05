@@ -130,7 +130,7 @@ Let an AI assistant help, safely
   firstboot mcp disable                             switch every assistant off
 
 Scopes: read (default), operate (restart an app, run a backup), deploy (deploy, update, roll back), network (VPN devices,
-allowed and blocked websites), security (trusted and banned addresses), admin (everything, plus component updates).
+allowed and blocked websites), security (ban a single address for up to 24 hours), admin (everything, plus component updates).
 Dangerous actions always wait for your approval: firstboot mcp approvals. Secrets are never sent to an assistant.
 ";
 

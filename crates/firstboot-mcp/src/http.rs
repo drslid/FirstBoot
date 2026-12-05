@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -18,9 +18,10 @@ use rmcp::transport::streamable_http_server::session::never::NeverSessionManager
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use serde_json::{json, Value};
 
-use crate::config::{Scope, ScopeSet};
+use crate::config::{Config, Scope, ScopeSet};
 use crate::handler::McpHandler;
 use crate::oauth::{self, client_ip};
+use crate::standing::{self, Refusal};
 use crate::state::{AppState, Principal};
 use crate::{tools, util};
 
@@ -113,8 +114,32 @@ fn host_ok(st: &AppState, headers: &HeaderMap) -> bool {
             .any(|h| h.eq_ignore_ascii_case(&host))
 }
 
+/// Is this peer the reverse proxy? A Unix socket has no address: its 0660 mode is the gate, so the
+/// peer is the proxy. Over TCP the peer's address must be one of `trusted_proxies`.
+fn peer_is_proxy(cfg: &Config, peer: Option<std::net::IpAddr>) -> bool {
+    cfg.behind_proxy && peer.is_none_or(|ip| cfg.trusted_proxies.contains(&ip.to_canonical()))
+}
+
+/// `X-Real-IP` is believed only from the proxy. From anyone else it is dropped, and a TCP peer is
+/// recorded under its own address.
+fn settle_client_ip(cfg: &Config, req: &mut Request) {
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip());
+    if peer_is_proxy(cfg, peer) {
+        return;
+    }
+    let headers = req.headers_mut();
+    headers.remove("x-real-ip");
+    if let Some(v) = peer.and_then(|ip| HeaderValue::from_str(&ip.to_string()).ok()) {
+        headers.insert("x-real-ip", v);
+    }
+}
+
 /// Host and Origin checks, the panic switch and the security headers, for every request.
-async fn gate(State(st): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+async fn gate(State(st): State<Arc<AppState>>, mut req: Request, next: Next) -> Response {
+    settle_client_ip(&st.cfg, &mut req);
     let path = req.uri().path().to_string();
     let known = ROUTES.contains(&path.as_str());
     let mut resp = if !known || !host_ok(&st, req.headers()) {
@@ -276,7 +301,7 @@ fn authenticate(st: &AppState, token: &str, ip: &str) -> Result<Principal, Respo
             .flatten();
         let Some(c) = found else {
             st.audit
-                .log("auth_failed", json!({"why": "static token", "ip": ip}));
+                .log_public("auth_failed", ip, json!({"why": "static token", "ip": ip}));
             return Err(invalid("the token is not valid"));
         };
         if c.scopes.is_empty() {
@@ -309,7 +334,7 @@ fn authenticate(st: &AppState, token: &str, ip: &str) -> Result<Principal, Respo
         Ok(c) => c,
         Err(e) => {
             st.audit
-                .log("auth_failed", json!({"why": e.to_string(), "ip": ip}));
+                .log_public("auth_failed", ip, json!({"why": e.to_string(), "ip": ip}));
             return Err(invalid("the access token is not valid"));
         }
     };
@@ -319,8 +344,9 @@ fn authenticate(st: &AppState, token: &str, ip: &str) -> Result<Principal, Respo
         .grant(&claims.grant)
         .filter(|g| g.is_active() && g.client_id == claims.client_id)
     else {
-        st.audit.log(
+        st.audit.log_public(
             "auth_failed",
+            ip,
             json!({"why": "grant revoked or unknown", "grant": claims.grant, "ip": ip}),
         );
         return Err(invalid("the grant was revoked"));
@@ -331,6 +357,26 @@ fn authenticate(st: &AppState, token: &str, ip: &str) -> Result<Principal, Respo
         .is_some_and(|c| c.disabled)
     {
         return Err(invalid("the client was disabled"));
+    }
+    // So does the person behind it: a user who is gone, disabled, demoted or who changed their
+    // credentials takes the grant with them.
+    match standing::enforce(st, &grant, ip) {
+        Ok(()) => {}
+        Err(Refusal::Revoked(_)) => return Err(invalid("the grant was revoked")),
+        Err(Refusal::Unavailable) => {
+            let mut r = (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": "temporarily_unavailable"}).to_string(),
+            )
+                .into_response();
+            r.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            r.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
+            return Err(r);
+        }
     }
     let scopes = ScopeSet::parse(&claims.scope).intersect(&grant.effective_scopes());
     if scopes.is_empty() {
@@ -357,7 +403,8 @@ fn authenticate(st: &AppState, token: &str, ip: &str) -> Result<Principal, Respo
     })
 }
 
-/// Serve on a loopback TCP address. Any other address is refused.
+/// Serve on a loopback TCP address. Any other address is refused. The peer address is kept, so that
+/// `X-Real-IP` is believed only from a trusted proxy (loopback by default).
 pub async fn serve_tcp(
     st: Arc<AppState>,
     addr: SocketAddr,
@@ -365,9 +412,12 @@ pub async fn serve_tcp(
 ) -> anyhow::Result<()> {
     anyhow::ensure!(addr.ip().is_loopback(), "refusing to listen on {addr}: only 127.0.0.1 or ::1 are allowed (nginx fronts the public side)");
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, router(st))
-        .with_graceful_shutdown(shutdown)
-        .await?;
+    axum::serve(
+        listener,
+        router(st).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await?;
     Ok(())
 }
 
@@ -386,4 +436,70 @@ pub async fn serve_unix(
         .with_graceful_shutdown(shutdown)
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(peer: Option<&str>, real_ip: Option<&str>) -> Request {
+        let mut b = axum::http::Request::builder().uri("/token");
+        if let Some(v) = real_ip {
+            b = b.header("x-real-ip", v);
+        }
+        let mut req = b.body(Body::empty()).unwrap();
+        if let Some(p) = peer {
+            let addr: SocketAddr = p.parse().unwrap();
+            req.extensions_mut().insert(ConnectInfo(addr));
+        }
+        req
+    }
+
+    fn ip_after(cfg: &Config, peer: Option<&str>, real_ip: Option<&str>) -> String {
+        let mut req = request(peer, real_ip);
+        settle_client_ip(cfg, &mut req);
+        client_ip(req.headers())
+    }
+
+    #[test]
+    fn x_real_ip_is_believed_only_from_the_proxy() {
+        let mut cfg = Config::new("https://mcp.example.com").unwrap();
+        // The Unix socket has no peer address: it is the proxy.
+        assert_eq!(ip_after(&cfg, None, Some("203.0.113.9")), "203.0.113.9");
+        assert_eq!(
+            ip_after(&cfg, Some("127.0.0.1:5555"), Some("203.0.113.9")),
+            "203.0.113.9"
+        );
+        assert_eq!(
+            ip_after(&cfg, Some("[::1]:5555"), Some("203.0.113.9")),
+            "203.0.113.9"
+        );
+        // Any other TCP peer is not the proxy: its own address counts, the header is dropped.
+        assert_eq!(
+            ip_after(&cfg, Some("198.51.100.4:40000"), Some("203.0.113.9")),
+            "198.51.100.4"
+        );
+        assert_eq!(
+            ip_after(&cfg, Some("198.51.100.4:40000"), None),
+            "198.51.100.4"
+        );
+        // Not behind a proxy at all: the header is never believed.
+        cfg.behind_proxy = false;
+        assert_eq!(ip_after(&cfg, None, Some("203.0.113.9")), "local");
+        assert_eq!(
+            ip_after(&cfg, Some("127.0.0.1:5555"), Some("203.0.113.9")),
+            "127.0.0.1"
+        );
+        // A configured proxy address.
+        cfg.behind_proxy = true;
+        cfg.trusted_proxies = vec!["10.9.8.7".parse().unwrap()];
+        assert_eq!(
+            ip_after(&cfg, Some("10.9.8.7:1"), Some("203.0.113.9")),
+            "203.0.113.9"
+        );
+        assert_eq!(
+            ip_after(&cfg, Some("127.0.0.1:1"), Some("203.0.113.9")),
+            "127.0.0.1"
+        );
+    }
 }

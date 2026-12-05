@@ -41,6 +41,7 @@ url = "2"
 serde_urlencoded = "0.7"
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 subtle = "2"
+libc = "0.2.191"
 
 [dev-dependencies]
 tempfile.workspace = true

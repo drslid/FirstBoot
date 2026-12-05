@@ -9,7 +9,7 @@
   import { t, tn } from '../../lib/i18n';
   import { ago, clock, left, num } from '../../lib/format';
   import { resource } from '../../lib/resource.svelte';
-  import { act, can, errorText, isAdvanced } from '../../lib/store.svelte';
+  import { act, confirmFirst, can, errorText, isAdvanced } from '../../lib/store.svelte';
 
   interface List {
     id: string;
@@ -141,7 +141,7 @@
           <div class="end">
             <span class="num muted only-wide text-[13px]">{t('blk.hits', { n: num(l.hits_24h) })}</span>
             <Switch checked={l.enabled} label={l.enabled ? t('common.on') : t('common.off')} disabled={!owner} onchange={(v) => act(() => api.post(`/network/lists/${l.id}/toggle`, { enabled: v }))} />
-            {#if owner}<button type="button" class="iconbtn bare" aria-label={t('blk.remove_list', { name: l.name })} onclick={() => act(() => api.del(`/network/lists/${l.id}`))}><Icon name="trash" /></button>{/if}
+            {#if owner}<button type="button" class="iconbtn bare" aria-label={t('blk.remove_list', { name: l.name })} onclick={() => confirmFirst({ title: t('blk.remove_list_title', { name: l.name }), text: t('blk.remove_list_text'), button: t('common.remove') }, () => void act(() => api.del(`/network/lists/${l.id}`)))}><Icon name="trash" /></button>{/if}
           </div>
         </li>
       {/each}

@@ -4,6 +4,7 @@
   import Switch from './lib/Switch.svelte';
   import Palette from './lib/Palette.svelte';
   import UndoBar from './lib/UndoBar.svelte';
+  import ConfirmSheet from './lib/ConfirmSheet.svelte';
   import Login from './screens/Login.svelte';
   import Home from './screens/Home.svelte';
   import { t } from './lib/i18n';
@@ -140,3 +141,4 @@
   <Palette />
 {/if}
 <UndoBar />
+<ConfirmSheet />

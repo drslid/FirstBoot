@@ -27,9 +27,15 @@ pub enum Kind {
     Domain,
     /// An IP address, or a network no wider than a /16 (IPv4) or /32 (IPv6).
     Addr,
+    /// An IP address, or a network no wider than a /24 (IPv4) or /64 (IPv6): what may be banned or trusted.
+    AddrNarrow,
+    /// One IP address, no network.
+    Host,
     Port,
     /// `30s`, `15m`, `24h`, `7d`.
     Dur,
+    /// A duration of 24 hours at most (`1440m`, `24h`, `1d`).
+    DurDay,
     Num,
     /// `256m`, `1g`.
     Size,
@@ -97,6 +103,8 @@ pub struct Entry {
     pub stdin: bool,
     /// Gets the long time limit.
     pub long: bool,
+    /// Flags that must be present.
+    pub require: &'static [&'static str],
 }
 
 const fn e(
@@ -112,11 +120,17 @@ const fn e(
         change,
         stdin: false,
         long: false,
+        require: &[],
     }
 }
 
 const fn long(mut x: Entry) -> Entry {
     x.long = true;
+    x
+}
+
+const fn requires(mut x: Entry, flags: &'static [&'static str]) -> Entry {
+    x.require = flags;
     x
 }
 
@@ -176,7 +190,9 @@ pub static PANEL: &[Entry] = &[
     e(&["alert", "status"], &[], &[], Never),
     e(&["profile", "show"], &[], &[], Never),
     e(&["mcp", "clients"], &[], &[], Never),
-    e(&["undo"], &[], &[sw("--list")], Change::Unless("--list")),
+    // `undo` restores the newest backup of whatever FirstBoot changed last, installer-owned files included: the panel
+    // may only list it.
+    requires(e(&["undo"], &[], &[sw("--list")], Never), &["--list"]),
     // --- apps
     Entry {
         stdin: true,
@@ -270,14 +286,14 @@ pub static PANEL: &[Entry] = &[
     // --- defence
     e(
         &["ban", "add"],
-        &[(Addr, REQ)],
+        &[(AddrNarrow, REQ)],
         &[val("--for", Dur), val("--reason", Text)],
         Always,
     ),
     e(&["ban", "remove"], &[(Addr, REQ)], &[], Always),
     e(
         &["trust", "add"],
-        &[(Addr, REQ)],
+        &[(AddrNarrow, REQ)],
         &[
             val("--for", Dur),
             val("--reason", Text),
@@ -348,17 +364,16 @@ pub static MCP: &[Entry] = &[
     e(&["block", "deny"], &[(Domain, REQ)], &[], Always),
     long(e(&["backup", "now"], &[], &[], Always)),
     long(e(&["update", "apply"], &[(Name, REQ)], &[], Always)),
-    e(
-        &["trust", "add"],
-        &[(Addr, REQ)],
-        &[val("--for", Dur), val("--reason", Text)],
-        Always,
-    ),
-    e(
-        &["ban", "add"],
-        &[(Addr, REQ)],
-        &[val("--for", Dur)],
-        Always,
+    // One address for at most a day: an AI client cannot ban an admin's network, and a mistake ends by itself. Nothing
+    // here can trust an address (that would exempt it from the defences for good).
+    requires(
+        e(
+            &["ban", "add"],
+            &[(Host, REQ)],
+            &[val("--for", DurDay)],
+            Always,
+        ),
+        &["--for"],
     ),
 ];
 
@@ -415,7 +430,7 @@ fn domain_ok(s: &str) -> bool {
         })
 }
 
-fn addr_ok(s: &str) -> bool {
+fn addr_ok(s: &str, min_v4: u64, min_v6: u64) -> bool {
     let (host, prefix) = match s.split_once('/') {
         Some((h, p)) => (h, Some(p)),
         None => (s, None),
@@ -430,9 +445,26 @@ fn addr_ok(s: &str) -> bool {
         None => true,
         Some(p) => {
             let Some(n) = digits(p, 3) else { return false };
-            n <= if ip.is_ipv4() { 32 } else { 128 } && n >= if ip.is_ipv4() { 16 } else { 32 }
+            n <= if ip.is_ipv4() { 32 } else { 128 }
+                && n >= if ip.is_ipv4() { min_v4 } else { min_v6 }
         }
     }
+}
+
+/// A duration of `s`, `m`, `h` or `d` that is at most one day.
+fn day_or_less(s: &str) -> bool {
+    if !Dur.accepts(s) {
+        return false;
+    }
+    let (n, unit) = s.split_at(s.len() - 1);
+    let n: u64 = n.parse().unwrap_or(u64::MAX);
+    let secs = match unit {
+        "s" => n,
+        "m" => n.saturating_mul(60),
+        "h" => n.saturating_mul(3600),
+        _ => n.saturating_mul(86_400),
+    };
+    secs <= 86_400
 }
 
 fn image_ok(s: &str) -> bool {
@@ -490,7 +522,9 @@ impl Kind {
             Label => text_ok(s, 60),
             Text => text_ok(s, 200),
             Domain => domain_ok(s),
-            Addr => addr_ok(s),
+            Addr => addr_ok(s, 16, 32),
+            AddrNarrow => addr_ok(s, 24, 64),
+            Host => !s.contains('/') && addr_ok(s, 32, 128),
             Port => digits(s, 5).is_some_and(|p| (1..=65535).contains(&p)) && !s.starts_with('0'),
             Dur => {
                 if !s.is_ascii() {
@@ -502,6 +536,7 @@ impl Kind {
                     && !n.starts_with('0')
             }
             Num => digits(s, 6).is_some(),
+            DurDay => day_or_less(s),
             Size => {
                 if !s.is_ascii() {
                     return false;
@@ -610,6 +645,9 @@ pub fn check(who: Identity, argv: &[String]) -> Result<Plan, String> {
     if positionals < required {
         return Err("an argument is missing".into());
     }
+    if let Some(f) = entry.require.iter().find(|f| !flags_present.contains(f)) {
+        return Err(format!("{f} is required here"));
+    }
     // `update apply` without a name would also update FirstBoot itself, and `firstboot` is that component.
     if (entry.words == ["update", "apply"] || entry.words == ["update", "rollback"])
         && args.get(2).is_some_and(|c| c == "firstboot" || c == "self")
@@ -687,6 +725,7 @@ mod tests {
             "ban add 198.51.100.4 --for 1440m --reason spam --yes",
             "ban add 198.51.100.0/24 --yes",
             "ban add 2001:db8::1 --yes",
+            "ban add 2001:db8::/64 --yes",
             "trust add 192.0.2.7 --yes",
             "trust add 192.0.2.7 --for 30d --reason my-office --yes",
             "trust remove 192.0.2.7 --yes",
@@ -694,7 +733,6 @@ mod tests {
             "backup now --target local --yes",
             "alert quiet 22:00-07:00 --yes",
             "profile set standard --yes",
-            "undo --yes",
             "undo --list",
         ] {
             ok(Identity::Panel, s);
@@ -709,7 +747,9 @@ mod tests {
             "app logs shop --tail 20",
             "app deploy shop --image nginx:1.27 --domain shop.example.com --yes",
             "vpn add Phone --guest 7d --yes",
-            "trust add 192.0.2.7 --for 1h --yes",
+            "ban add 192.0.2.7 --for 1h --yes",
+            "ban add 192.0.2.7 --for 1d --yes",
+            "ban add 2001:db8::7 --for 1440m --yes",
             "backup now --yes",
         ] {
             ok(Identity::Mcp, s);
@@ -826,6 +866,18 @@ mod tests {
             &["profile", "set", "lite"],
             &["mcp", "revoke", "abc"],
             &["undo"],
+            &["undo", "--yes"],
+            &["undo", "--list"],
+            &["trust", "add", "192.0.2.7", "--for", "1h"],
+            &["trust", "add", "192.0.2.7"],
+            &["ban", "add", "192.0.2.7"],
+            &["ban", "add", "192.0.2.7", "--for", "25h"],
+            &["ban", "add", "192.0.2.7", "--for", "2d"],
+            &["ban", "add", "192.0.2.7", "--for", "9999d"],
+            &["ban", "add", "192.0.2.0/24", "--for", "1h"],
+            &["ban", "add", "198.51.0.0/16", "--for", "1h"],
+            &["ban", "add", "2001:db8::/64", "--for", "1h"],
+            &["ban", "add", "192.0.2.7", "--for", "1h", "--reason", "x"],
         ] {
             no(Identity::Mcp, argv);
         }
@@ -953,6 +1005,11 @@ mod tests {
             "app deploy x --yes --yes",
             "trust add 192.0.2.256",
             "trust add 192.0.2.7/8",
+            "trust add 192.0.2.0/23",
+            "trust add 198.51.0.0/16",
+            "trust add 2001:db8::/48",
+            "ban add 198.51.100.0/23",
+            "ban add 2001:db8::/32",
             "trust add 0.0.0.0",
             "trust add 0.0.0.0/0",
             "trust add ::/0",
@@ -1017,7 +1074,9 @@ mod tests {
         assert!(!ok(Identity::Panel, "check").mutating);
         assert!(ok(Identity::Panel, "check --fix time-sync --yes").mutating);
         assert!(!ok(Identity::Panel, "undo --list").mutating);
-        assert!(ok(Identity::Panel, "undo").mutating);
+        // the panel cannot roll back the newest backup, whatever that file is
+        no(Identity::Panel, &["undo"]);
+        no(Identity::Panel, &["undo", "--yes"]);
         assert!(!ok(Identity::Panel, "block lists").mutating);
         assert!(ok(Identity::Panel, "block lists refresh").mutating);
         assert!(ok(Identity::Panel, "backup now").long);

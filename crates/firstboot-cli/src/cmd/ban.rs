@@ -12,7 +12,7 @@ use crate::util::{self, Net};
 #[derive(Args, Debug)]
 #[command(
     about = "Blocked addresses",
-    long_about = "Lists, adds and removes bans (CrowdSec decisions). A ban is refused when it would cut you or the server off: trusted\naddresses, the server's own addresses and the address you are connected from are never banned.",
+    long_about = "Lists, adds and removes bans (CrowdSec decisions). A ban is refused when it would cut you or the server off: trusted\naddresses, the server's own addresses and the address you are connected from are never banned. Without a person at a terminal (the\npanel, MCP, a script, --json) the address you connect from is unknown, so a ban is a /24 (IPv4) or a /64 (IPv6) at most.",
     after_long_help = "Examples:\n  firstboot ban list\n  firstboot ban add 198.51.100.4 --for 1d --reason \"scanning\"\n  firstboot ban why 198.51.100.4\n  firstboot ban remove 198.51.100.4"
 )]
 pub struct Opts {
@@ -111,6 +111,12 @@ fn add(cx: &mut Cx, address: &str, duration: &str, reason: Option<String>) -> i3
         return cx.refuse(
             &format!("{net} is too wide to ban"),
             "a ban is a /16 (IPv4) or a /48 (IPv6) at most",
+        );
+    }
+    if common::unattended(cx) && common::too_wide_unattended(&net) {
+        return cx.refuse(
+            &format!("{net} is too wide to ban without a person at a terminal"),
+            "from the panel, MCP or a script a ban is a /24 (IPv4) or a /64 (IPv6) at most: the address you connect from cannot be checked",
         );
     }
     if let Some(t) = trust::trusted_nets(cx).iter().find(|t| t.overlaps(&net)) {
@@ -303,6 +309,11 @@ mod tests {
         );
         assert_eq!(run(add_args("127.0.0.1"), &mut cx), 4);
         assert_eq!(run(add_args("10.0.0.0/8"), &mut cx), 4, "too wide");
+        assert_eq!(
+            run(add_args("198.51.100.0/23"), &mut cx),
+            4,
+            "wider than a /24 needs a person at a terminal (the test has none)"
+        );
         assert!(!s.called("cscli decisions add"));
     }
 

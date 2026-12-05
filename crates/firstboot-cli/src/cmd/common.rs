@@ -209,16 +209,76 @@ pub fn open_ports(cx: &Cx) -> Vec<OpenPort> {
         .unwrap_or_default()
 }
 
+/// Where the locks that serialise read-modify-write cycles are kept.
+pub const LOCKS_DIR: &str = "/var/lib/firstboot/locks";
+
+/// Runs `f` while holding the exclusive lock `name`, so that two `firstboot` processes (the admin's terminal, the panel
+/// through the helper, a timer) never read, change and write the same file at the same time. Take it once, at the entry
+/// of a command: the lock is not reentrant, and a second `locked` with the same name in `f` would wait forever.
+/// A dry run changes nothing and takes no lock.
+pub fn locked<T>(cx: &mut Cx, name: &str, f: impl FnOnce(&mut Cx) -> T) -> anyhow::Result<T> {
+    if cx.ctx.dry_run {
+        return Ok(f(cx));
+    }
+    let path = cx.path(&format!("{LOCKS_DIR}/{name}.lock"));
+    firstboot_core::with_lock(&path, || f(cx))
+}
+
 /// "The current user's SSH address" from `SSH_CONNECTION` (client address, client port, server address, server port).
+/// Only an admin's own terminal has it: the helper (panel, MCP) starts `firstboot` with a clean environment.
 pub fn ssh_client() -> Option<(IpAddr, IpAddr)> {
     let v = std::env::var("SSH_CONNECTION").ok()?;
     let f: Vec<&str> = v.split_whitespace().collect();
     Some((f.first()?.parse().ok()?, f.get(2)?.parse().ok()?))
 }
 
+/// Is nobody at a terminal (the helper, a script, `--json`)? Then the address the admin connects from is not known,
+/// and `ssh_client` cannot protect it.
+pub fn unattended(cx: &Cx) -> bool {
+    use std::io::IsTerminal;
+    cx.json() || !std::io::stdin().is_terminal()
+}
+
+/// The widest network an unattended caller may ban or trust: a /24 (IPv4) or a /64 (IPv6). A wider one could hold the
+/// admin's own address, and there is no way to check.
+pub fn too_wide_unattended(net: &Net) -> bool {
+    net.prefix < if net.addr.is_ipv4() { 24 } else { 64 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lock_is_held_while_the_command_runs() {
+        use crate::cx::testing::cx_with;
+        use crate::sys::fake::FakeSys;
+        let (mut cx, d, _s) = cx_with(FakeSys::new());
+        let path = d.path().join("var/lib/firstboot/locks/vpn.lock");
+        let busy = locked(&mut cx, "vpn", |_| {
+            firstboot_core::lock(&path, false).unwrap().is_none()
+        })
+        .unwrap();
+        assert!(busy, "a second process would wait");
+        assert!(
+            firstboot_core::lock(&path, false).unwrap().is_some(),
+            "and it is free again afterwards"
+        );
+        cx.ctx.dry_run = true;
+        assert!(locked(&mut cx, "other", |_| ()).is_ok());
+        assert!(!d.path().join("var/lib/firstboot/locks/other.lock").exists());
+    }
+
+    #[test]
+    fn unattended_callers_get_narrow_networks_only() {
+        let n = |s: &str| Net::parse(s).unwrap();
+        assert!(!too_wide_unattended(&n("198.51.100.4")));
+        assert!(!too_wide_unattended(&n("198.51.100.0/24")));
+        assert!(too_wide_unattended(&n("198.51.0.0/16")));
+        assert!(too_wide_unattended(&n("198.51.100.0/23")));
+        assert!(!too_wide_unattended(&n("2001:db8::/64")));
+        assert!(too_wide_unattended(&n("2001:db8::/48")));
+    }
 
     #[test]
     fn ip_addr_output() {

@@ -48,15 +48,7 @@ impl State {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-        }
-        std::fs::rename(&tmp, path)?;
-        Ok(())
+        crate::safefs::write_new(path, &serde_json::to_vec_pretty(self)?, 0o600, None)
     }
 
     pub fn set(&mut self, id: &str, status: StepStatus, evidence: &str) {

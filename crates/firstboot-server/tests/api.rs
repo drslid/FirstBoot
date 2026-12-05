@@ -5,7 +5,7 @@ use argon2::Params;
 use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use axum::Router;
-use firstboot_server::api::{router, seed_demo_users, AppState, DEMO_ACCOUNTS};
+use firstboot_server::api::{router, seed_demo_users, AppState, HostPolicy, DEMO_ACCOUNTS};
 use firstboot_server::audit::Audit;
 use firstboot_server::auth::{totp_code, unix_now, Auth, Role, Store, MAX_FAILURES, TOTP_PERIOD};
 use firstboot_server::backend::DemoBackend;
@@ -384,14 +384,23 @@ async fn home_tells_the_story_of_the_demo_server() {
 }
 
 #[tokio::test]
-async fn revoking_a_device_can_be_undone() {
+async fn undo_runs_the_opposite_action_and_only_once() {
     let st = state();
     let c = signed_in(&st, "owner").await;
-    let r = c.post("/api/network/devices/phone/revoke", json!({})).await;
+    let count = |v: &Value| v["bans"].as_array().unwrap().len();
+    let before = count(&c.get("/api/security/blocked").await.body);
+    let r = c
+        .post(
+            "/api/security/blocked",
+            json!({"address": "203.0.113.77", "minutes": 60}),
+        )
+        .await;
     assert_eq!(r.status, StatusCode::OK);
-    assert_eq!(r.body["undo"]["label"], "device_revoked");
-    let count = |v: &Value| v["devices"].as_array().unwrap().len();
-    assert_eq!(count(&c.get("/api/network/devices").await.body), 3);
+    assert_eq!(r.body["undo"]["label"], "ban_added");
+    assert_eq!(
+        count(&c.get("/api/security/blocked").await.body),
+        before + 1
+    );
 
     let wrong = c.post("/api/undo", json!({"id": 999})).await;
     assert_eq!(wrong.status, StatusCode::GONE);
@@ -400,12 +409,69 @@ async fn revoking_a_device_can_be_undone() {
         c.post("/api/undo", json!({"id": id})).await.status,
         StatusCode::OK
     );
-    assert_eq!(count(&c.get("/api/network/devices").await.body), 4);
-    // an undo works once
+    assert_eq!(count(&c.get("/api/security/blocked").await.body), before);
     assert_eq!(
         c.post("/api/undo", json!({"id": id})).await.status,
         StatusCode::GONE
     );
+    let audit = c.get("/api/system/audit").await;
+    assert!(audit.body["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["action"] == "undo ban.remove 203.0.113.77" && e["result"] == "ok"));
+}
+
+#[tokio::test]
+async fn what_has_no_clean_opposite_offers_no_undo() {
+    let st = state();
+    let c = signed_in(&st, "owner").await;
+    let r = c.post("/api/network/devices/phone/revoke", json!({})).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body["undo"].is_null(), "{:?}", r.body);
+    let count = |v: &Value| v["devices"].as_array().unwrap().len();
+    assert_eq!(count(&c.get("/api/network/devices").await.body), 3);
+    // an older offer does not survive a change that offers none
+    let ban = c
+        .post("/api/security/blocked", json!({"address": "203.0.113.78"}))
+        .await;
+    let id = ban.body["undo"]["id"].clone();
+    c.post("/api/network/devices/laptop/revoke", json!({}))
+        .await;
+    assert_eq!(
+        c.post("/api/undo", json!({"id": id})).await.status,
+        StatusCode::GONE
+    );
+}
+
+#[tokio::test]
+async fn bans_and_trust_stop_at_a_24_or_a_64() {
+    let st = state();
+    let c = signed_in(&st, "owner").await;
+    for (path, address, status) in [
+        ("/api/security/blocked", "203.0.113.0/24", StatusCode::OK),
+        ("/api/security/blocked", "2001:db8:1:2::/64", StatusCode::OK),
+        (
+            "/api/security/blocked",
+            "203.0.0.0/16",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/security/blocked",
+            "2001:db8::/48",
+            StatusCode::BAD_REQUEST,
+        ),
+        ("/api/security/blocked", "0.0.0.0", StatusCode::BAD_REQUEST),
+        ("/api/security/trusted", "203.0.113.0/25", StatusCode::OK),
+        (
+            "/api/security/trusted",
+            "10.0.0.0/8",
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let r = c.post(path, json!({"address": address})).await;
+        assert_eq!(r.status, status, "{address}: {:?}", r.body);
+    }
 }
 
 #[tokio::test]
@@ -761,4 +827,313 @@ async fn the_setup_token_is_printed_once_and_deleted_with_the_first_owner() {
     assert!(!file.exists(), "the token must not outlive the setup");
     assert_eq!(c.get("/api/session").await.body["needs_setup"], false);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+async fn deployer_with_all_grants(st: &Arc<AppState>) -> Client {
+    st.auth.change_role("dev", Role::Deployer, vec!["*".into()]);
+    signed_in(st, "dev").await
+}
+
+#[tokio::test]
+async fn a_deployer_cannot_publish_an_app_claim_a_domain_or_paste_compose() {
+    let st = state();
+    let dev = deployer_with_all_grants(&st).await;
+    for body in [
+        json!({"source": "image", "name": "site", "image": "nginx:1", "public": true}),
+        json!({"source": "image", "name": "site", "image": "nginx:1", "domain": "site.example.com"}),
+        json!({"source": "compose", "name": "site", "compose": "services:\n  web:\n    image: nginx:1\n"}),
+    ] {
+        let r = dev.post("/api/apps", body.clone()).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{body}");
+        assert!(r.body["message"].as_str().unwrap().contains("for owners"));
+    }
+    // plain deployments stay open to the deployer
+    for body in [
+        json!({"source": "image", "name": "site", "image": "nginx:1", "public": false, "domain": ""}),
+        json!({"source": "catalogue", "name": "flows", "catalogue_id": "n8n"}),
+    ] {
+        let r = dev.post("/api/apps", body.clone()).await;
+        assert_eq!(r.status, StatusCode::OK, "{body} {:?}", r.body);
+    }
+    // the owner keeps every option
+    let owner = signed_in(&st, "owner").await;
+    let r = owner
+        .post(
+            "/api/apps",
+            json!({"source": "image", "name": "pub", "image": "nginx:1", "public": true, "domain": "pub.example.com"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+}
+
+#[tokio::test]
+async fn a_deployer_reads_only_the_apps_it_holds() {
+    let st = state();
+    let dev = signed_in(&st, "dev").await;
+    for path in ["/api/apps/shop", "/api/apps/shop/logs"] {
+        assert_eq!(dev.get(path).await.status, StatusCode::OK, "{path}");
+    }
+    for path in ["/api/apps/n8n", "/api/apps/n8n/logs?lines=5"] {
+        assert_eq!(dev.get(path).await.status, StatusCode::NOT_FOUND, "{path}");
+    }
+    let home = dev.get("/api/home").await;
+    let names: Vec<&str> = home.body["apps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["name"].as_str().unwrap())
+        .collect();
+    assert!(!names.is_empty() && names.iter().all(|n| ["shop", "uptime-kuma"].contains(n)));
+    let owner = signed_in(&st, "owner").await;
+    assert_eq!(owner.get("/api/apps/n8n").await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn reads_refuse_what_the_schema_refuses() {
+    let st = state();
+    let owner = signed_in(&st, "owner").await;
+    for path in [
+        "/api/network/devices/--help/activity",
+        "/api/network/stats?device=a%20b",
+        "/api/network/queries?device=-x",
+        "/api/network/queries?status=a%3Bb",
+    ] {
+        assert_eq!(
+            owner.get(path).await.status,
+            StatusCode::BAD_REQUEST,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        owner.get("/api/apps/Shop%20x").await.status,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn changing_the_password_signs_out_the_other_sessions() {
+    let st = state();
+    let a = signed_in(&st, "owner").await;
+    let mut b = Client::new(&st);
+    assert_eq!(b.login("owner", 1).await.status, StatusCode::OK);
+    assert_eq!(b.get("/api/home").await.status, StatusCode::OK);
+    let r = a
+        .post(
+            "/api/auth/password",
+            json!({"current": "demo-owner-password", "new": "a brand new passphrase"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(a.get("/api/home").await.status, StatusCode::OK);
+    assert_eq!(b.get("/api/home").await.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_live_dns_stream_ends_when_the_session_does() {
+    use std::time::Duration;
+    let st = state();
+    let c = signed_in(&st, "owner").await;
+    let cookie = c.cookie.clone().unwrap();
+    let req = Request::builder()
+        .uri("/api/network/queries/stream")
+        .header(header::HOST, HOST)
+        .header(header::COOKIE, &cookie)
+        .body(Body::empty())
+        .unwrap();
+    let res = c.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let mut body = res.into_body();
+    assert!(body.frame().await.is_some());
+    st.auth.logout(cookie.strip_prefix("fb_session=").unwrap());
+    let next = tokio::time::timeout(Duration::from_secs(5), body.frame())
+        .await
+        .expect("the stream should end within a tick");
+    assert!(next.is_none());
+}
+
+#[tokio::test]
+async fn demoting_an_owner_ends_their_sessions_and_the_last_owner_stays() {
+    let st = state();
+    let owner = signed_in(&st, "owner").await;
+    st.auth.insert_user(st.auth.make_user(
+        "second",
+        Role::Owner,
+        "another long passphrase",
+        b"12345678901234567890",
+        &[],
+    ));
+    let put = |name: &'static str, role: &'static str| {
+        let (owner, path) = (&owner, format!("/api/system/users/{name}"));
+        async move {
+            owner
+                .send(
+                    Method::PUT,
+                    &path,
+                    Some(json!({"role": role})),
+                    Some(&format!("http://{HOST}")),
+                )
+                .await
+        }
+    };
+    assert_eq!(put("second", "viewer").await.status, StatusCode::OK);
+    assert_eq!(put("owner", "viewer").await.status, StatusCode::CONFLICT);
+    assert_eq!(put("nobody", "viewer").await.status, StatusCode::NOT_FOUND);
+}
+
+// ---- Host allowlist ---------------------------------------------------------------------------
+
+fn guarded(allowed: &[&str]) -> Arc<AppState> {
+    let auth = Auth::with_params(
+        Store::memory(),
+        "test",
+        Params::new(256, 1, 1, None).unwrap(),
+    );
+    seed_demo_users(&auth);
+    let allowed: Vec<String> = allowed.iter().map(|s| s.to_string()).collect();
+    Arc::new(
+        AppState::new(
+            auth,
+            Audit::memory(),
+            Box::new(DemoBackend::new()),
+            false,
+            true,
+        )
+        .with_host_policy(HostPolicy::new(&allowed, "srv-paris-01")),
+    )
+}
+
+async fn status_for(app: &Router, headers: &[(&str, &str)]) -> StatusCode {
+    let mut req = Request::builder().uri("/api/session");
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    app.clone()
+        .oneshot(req.body(Body::empty()).unwrap())
+        .await
+        .unwrap()
+        .status()
+}
+
+#[tokio::test]
+async fn only_known_hosts_reach_the_panel() {
+    let st = guarded(&["10.8.0.1", "panel.example.com"]);
+    for proxied in [true, false] {
+        let app = router(st.clone(), proxied);
+        for good in [
+            "10.8.0.1",
+            "10.8.0.1:80",
+            "panel.example.com",
+            "PANEL.example.com:8443",
+            "srv-paris-01",
+            "localhost:8480",
+            "127.0.0.1:8480",
+            "[::1]:8480",
+        ] {
+            assert_eq!(
+                status_for(&app, &[("host", good)]).await,
+                StatusCode::OK,
+                "{good}"
+            );
+        }
+        for bad in [
+            "evil.example",
+            "10.8.0.2",
+            "10.8.0.1.evil.example",
+            "evil.example:80@10.8.0.1",
+            "",
+        ] {
+            assert_eq!(
+                status_for(&app, &[("host", bad)]).await,
+                StatusCode::MISDIRECTED_REQUEST,
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            status_for(&app, &[]).await,
+            StatusCode::MISDIRECTED_REQUEST,
+            "no Host at all"
+        );
+    }
+    // the proxy's X-Forwarded-Host is checked too, and ignored when it cannot be the proxy
+    let behind = router(st.clone(), true);
+    assert_eq!(
+        status_for(
+            &behind,
+            &[("host", "10.8.0.1"), ("x-forwarded-host", "evil.example")]
+        )
+        .await,
+        StatusCode::MISDIRECTED_REQUEST
+    );
+    assert_eq!(
+        status_for(
+            &behind,
+            &[
+                ("host", "10.8.0.1"),
+                ("x-forwarded-host", "10.8.0.1, evil.example")
+            ]
+        )
+        .await,
+        StatusCode::MISDIRECTED_REQUEST
+    );
+    assert_eq!(
+        status_for(
+            &behind,
+            &[
+                ("host", "10.8.0.1"),
+                ("x-forwarded-host", "panel.example.com")
+            ]
+        )
+        .await,
+        StatusCode::OK
+    );
+    let direct = router(st, false);
+    assert_eq!(
+        status_for(
+            &direct,
+            &[("host", "10.8.0.1"), ("x-forwarded-host", "evil.example")]
+        )
+        .await,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn without_allowed_hosts_an_address_passes_but_a_name_does_not() {
+    let app = router(guarded(&[]), true);
+    assert_eq!(
+        status_for(&app, &[("host", "10.8.0.1")]).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        status_for(&app, &[("host", "[fd00::1]:80")]).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        status_for(&app, &[("host", "evil.example")]).await,
+        StatusCode::MISDIRECTED_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn forwarded_host_counts_for_csrf_only_behind_the_proxy() {
+    let st = state();
+    let post = |proxied: bool| {
+        let app = router(st.clone(), proxied);
+        async move {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/logout")
+                .header(header::HOST, HOST)
+                .header("x-forwarded-host", "evil.example")
+                .header(header::ORIGIN, "http://evil.example")
+                .body(Body::empty())
+                .unwrap();
+            let res = app.oneshot(req).await.unwrap();
+            res.status()
+        }
+    };
+    // from a direct connection the header is just a header: the origin does not match Host
+    assert_eq!(post(false).await, StatusCode::FORBIDDEN);
+    // the proxy on the socket vouches for it
+    assert_ne!(post(true).await, StatusCode::FORBIDDEN);
 }

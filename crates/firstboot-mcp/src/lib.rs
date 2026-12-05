@@ -12,6 +12,7 @@
 pub mod allownft;
 pub mod approvals;
 pub mod audit;
+pub mod authguard;
 pub mod backend;
 pub mod cimd;
 pub mod config;
@@ -19,12 +20,14 @@ pub mod exec;
 pub mod handler;
 pub mod http;
 pub mod jwt;
+pub mod lock;
 pub mod mem;
 pub mod net;
 pub mod oauth;
 pub mod ratelimit;
 pub mod redact;
 pub mod redirect;
+pub mod standing;
 pub mod state;
 pub mod statics;
 pub mod store;
@@ -71,7 +74,9 @@ pub fn build_state(
         daily: DailyBudget::new(cfg.writes_per_day),
         ip_limiter: Limiter::new(60, 30),
         reg_limiter: Limiter::new(cfg.register_per_minute, cfg.register_burst),
+        reg_global_limiter: Limiter::new(cfg.register_per_minute * 3, cfg.register_burst * 2),
         login_limiter: Limiter::new(6, 5),
+        login_global_limiter: Limiter::new(60, 20),
         cimd_cache: Mutex::new(HashMap::new()),
         pending: Mutex::new(HashMap::new()),
         codes: Mutex::new(HashMap::new()),

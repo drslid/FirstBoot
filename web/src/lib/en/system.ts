@@ -130,6 +130,8 @@ export const system: Record<string, string> = {
   'acc.mcp_via': 'through {via}',
   'acc.mcp_revoke': 'Revoke',
   'acc.mcp_revoke_label': 'Revoke {name}',
+  'acc.mcp_revoke_title': 'Revoke {name}?',
+  'acc.mcp_revoke_text': '{name} loses its access at once. This cannot be undone: the assistant has to be connected and approved again.',
   'acc.scope.read': 'can look',
   'acc.scope.deploy': 'can deploy',
   'acc.audit': 'Audit log',

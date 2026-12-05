@@ -737,7 +737,7 @@ fn add_target(
     };
 
     if cx.ctx.read(PASS)?.is_none() {
-        let pw = util::random_secret(32);
+        let pw = util::random_secret(32)?;
         cx.write(PASS, &format!("{pw}\n"), 0o600)?;
         // shown right away: a later step may stop (an SFTP key still to install) and the password must not be lost
         if cx.json() {

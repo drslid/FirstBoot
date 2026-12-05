@@ -5,6 +5,7 @@
 
 mod ctx;
 mod runner;
+mod safefs;
 mod state;
 mod step;
 mod ui;
@@ -13,6 +14,7 @@ pub mod sys;
 
 pub use ctx::{Answers, Ctx};
 pub use runner::{exit, run_steps, RunOptions};
+pub use safefs::{lock, read_untrusted, with_lock, write_new, FileLock, Owner};
 pub use state::{State, StepState, StepStatus};
 pub use step::{Risk, Step, StepError};
 pub use ui::{Tag, Ui};

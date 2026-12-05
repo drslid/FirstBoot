@@ -25,6 +25,13 @@ impl Limiter {
         self.allow_at(key, Instant::now())
     }
 
+    /// Give back the token that `allow` took: a sign-in that succeeded is no sign of guessing.
+    pub fn refund(&self, key: &str) {
+        if let Some((tokens, _)) = self.buckets.lock().unwrap().get_mut(key) {
+            *tokens = (*tokens + 1.0).min(self.burst);
+        }
+    }
+
     fn allow_at(&self, key: &str, now: Instant) -> bool {
         let mut m = self.buckets.lock().unwrap();
         if m.len() > 10_000 {
@@ -89,6 +96,20 @@ mod tests {
         assert!(!l.allow_at("a", t0));
         assert!(l.allow_at("b", t0), "keys are independent");
         assert!(l.allow_at("a", t0 + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn a_refund_gives_the_token_back_up_to_the_burst() {
+        let l = Limiter::new(0, 2);
+        let t0 = Instant::now();
+        assert!(l.allow_at("a", t0) && l.allow_at("a", t0));
+        assert!(!l.allow_at("a", t0));
+        l.refund("a");
+        assert!(l.allow_at("a", t0));
+        l.refund("a");
+        l.refund("a");
+        l.refund("a");
+        assert!(l.allow_at("a", t0) && l.allow_at("a", t0) && !l.allow_at("a", t0));
     }
 
     #[test]

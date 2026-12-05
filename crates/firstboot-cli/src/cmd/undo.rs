@@ -13,7 +13,7 @@ const BACKUPS: &str = "/var/lib/firstboot/backups";
 #[derive(Args, Debug)]
 #[command(
     about = "Undo the last reversible change",
-    long_about = "Every file FirstBoot changes is first saved once. `undo` puts back the most recently changed one (the file as it was before\nFirstBoot touched it, or removes it when FirstBoot created it) and reloads the service that reads it. Run it again to go further back.",
+    long_about = "Every file FirstBoot changes is first saved once. `undo` puts back the most recently changed one (the file as it was before\nFirstBoot touched it, or removes it when FirstBoot created it) and reloads the service that reads it. Run it again to go further back. SSH, firewall, sudo and unit files (the server's hardening) are only put back with --yes.",
     after_long_help = "Examples:\n  firstboot undo --list     what can be undone, newest first\n  firstboot undo            put back the last change"
 )]
 pub struct Opts {
@@ -59,6 +59,25 @@ pub fn changes(cx: &Cx) -> Vec<Change> {
     v
 }
 
+/// Files the installer owns: the hardening (SSH, the firewall, sudo, units, kernel settings). `undo` puts them back
+/// only when the admin says yes (`--yes`, or at the prompt), because that takes the protection away.
+const INSTALLER_OWNED: &[&str] = &[
+    "/etc/ssh/",
+    "/etc/firstboot/nftables.nft",
+    "/etc/nftables",
+    "/etc/sudoers",
+    "/etc/systemd/system/",
+    "/lib/systemd/system/",
+    "/etc/sysctl.d/",
+    "/etc/pam.d/",
+    "/etc/crowdsec/",
+    "/etc/fail2ban/",
+];
+
+pub fn installer_owned(path: &str) -> bool {
+    INSTALLER_OWNED.iter().any(|p| path.starts_with(p))
+}
+
 fn epoch(t: std::time::SystemTime) -> u64 {
     t.duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -78,7 +97,7 @@ pub fn run(opts: Opts, cx: &mut Cx) -> i32 {
                     Tag::Ok,
                     &c.path,
                     Some(&format!("{} · {}", util::fmt_date(epoch(c.at)), if c.existed { "the original is saved" } else { "FirstBoot created it" })),
-                    json!({"kind":"change","path":c.path,"created_by_firstboot":!c.existed,"at":util::rfc3339(epoch(c.at))}),
+                    json!({"kind":"change","path":c.path,"created_by_firstboot":!c.existed,"installer_owned":installer_owned(&c.path),"at":util::rfc3339(epoch(c.at))}),
                 );
             }
             return Ok(exit::DONE);
@@ -87,6 +106,15 @@ pub fn run(opts: Opts, cx: &mut Cx) -> i32 {
         if cx.ctx.dry_run {
             cx.line(Tag::Skip, &format!("would restore {}", c.path), None);
             return Ok(exit::DONE);
+        }
+        if installer_owned(&c.path) {
+            crate::confirm_r!(
+                cx,
+                &format!(
+                    "{} is part of the server's hardening. Put it back as it was before FirstBoot set it up?",
+                    c.path
+                )
+            );
         }
         if !cx.ctx.restore_file(&c.path)? {
             return Ok(cx.fail(&format!("cannot restore {}", c.path), "its saved copy is gone"));
@@ -190,6 +218,17 @@ mod tests {
             std::fs::read_to_string(d.path().join("etc/ssh/sshd_config")).unwrap(),
             "hardened\n"
         );
+        assert_eq!(
+            run(Opts { list: false }, &mut cx),
+            3,
+            "SSH hardening is only put back when the admin says yes"
+        );
+        assert!(has(&cx, "warn", "part of the server's hardening"));
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("etc/ssh/sshd_config")).unwrap(),
+            "hardened\n"
+        );
+        cx.yes = true;
         assert_eq!(run(Opts { list: false }, &mut cx), 0);
         assert_eq!(
             std::fs::read_to_string(d.path().join("etc/ssh/sshd_config")).unwrap(),
@@ -201,6 +240,20 @@ mod tests {
         );
         assert_eq!(run(Opts { list: false }, &mut cx), 0);
         assert!(has(&cx, "ok", "nothing to undo"));
+    }
+
+    #[test]
+    fn hardening_paths_are_installer_owned() {
+        for p in [
+            "/etc/ssh/sshd_config.d/00-firstboot.conf",
+            "/etc/firstboot/nftables.nft",
+            "/etc/sudoers.d/firstboot",
+            "/etc/systemd/system/firstboot-helper.service",
+        ] {
+            assert!(installer_owned(p), "{p}");
+        }
+        assert!(!installer_owned("/srv/apps/blog/stack.yml"));
+        assert!(!installer_owned("/etc/firstboot/domains.json"));
     }
 
     #[test]

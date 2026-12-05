@@ -28,6 +28,7 @@ use firstboot_acme as acme;
 use firstboot_core::{Ctx, Risk, Step, StepError, Tag};
 use serde_json::{json, Value};
 
+use super::allowlist;
 use super::util::{self, extra, extra_true, Profile, BIN_DIR};
 
 pub const PANEL_BIN: &str = "/usr/local/bin/firstboot-server";
@@ -66,7 +67,6 @@ pub const MCP_CONF_DIR: &str = "/etc/firstboot/mcp/run";
 const USERS_JSON: &str = "/etc/firstboot/panel/users.json";
 pub const MCP_REGISTRY: &str = "/etc/firstboot/mcp/clients.json";
 const MCP_RUN_REGISTRY: &str = "/etc/firstboot/mcp/run/clients.json";
-const MCP_ALLOW_CONF: &str = "/etc/firstboot/mcp/run/allow.conf";
 const TLS_FAILED: &str = "/var/lib/firstboot/server-tls-failed.json";
 const CERTS_DIR: &str = "/etc/firstboot/certs";
 const WEBROOT: &str = "/var/www/firstboot-acme";
@@ -114,15 +114,18 @@ impl Settings {
 
 /// A host name that is safe on a command line and in a unit file.
 fn safe_host(h: &str) -> String {
-    let ok = !h.is_empty()
-        && h.len() <= 63
-        && h.chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
-    if ok {
+    if safe_name(h) && h.len() <= 63 {
         h.to_string()
     } else {
         "firstboot".into()
     }
+}
+
+fn safe_name(h: &str) -> bool {
+    !h.is_empty()
+        && h.len() <= 253
+        && h.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -192,6 +195,12 @@ WantedBy=multi-user.target\n"
 
 pub fn render_panel_unit(s: &Settings) -> String {
     let mem = s.profile.pick("64M", "96M", "128M");
+    let mut hosts = format!(" --allowed-host {}", s.vpn);
+    if let Some(name) = &s.panel_tls {
+        if safe_name(name) {
+            hosts.push_str(&format!(" --allowed-host {name}"));
+        }
+    }
     format!(
         "# Written by FirstBoot (step 14). The private panel: a Unix socket behind nginx on the VPN address, never TCP.\n\
 [Unit]\n\
@@ -203,7 +212,7 @@ Wants={HELPER_UNIT}\n\
 Type=simple\n\
 User={PANEL_USER}\n\
 Group={PANEL_USER}\n\
-ExecStart={PANEL_BIN} --socket {PANEL_SOCK} --data-dir {PANEL_DATA} --firstboot-bin {HELPER_RUN} --host {host}\n\
+ExecStart={PANEL_BIN} --socket {PANEL_SOCK} --data-dir {PANEL_DATA} --firstboot-bin {HELPER_RUN} --host {host}{hosts}\n\
 Restart=on-failure\n\
 RestartSec=3\n\
 StateDirectory=firstboot-panel\n\
@@ -297,6 +306,7 @@ WantedBy=multi-user.target\n"
 pub fn render_allow_service() -> String {
     format!(
         "# Written by FirstBoot (step 14). Refreshes the list of addresses allowed to reach the public MCP endpoint.\n\
+# The MCP user only writes a candidate in its own folder; root checks it line by line and writes the file nginx includes.\n\
 [Unit]\n\
 Description=FirstBoot: refresh the MCP vendor address list\n\
 After=network-online.target\n\
@@ -305,11 +315,13 @@ After=network-online.target\n\
 Type=oneshot\n\
 User={MCP_USER}\n\
 Group={MCP_USER}\n\
-ExecStart={MCP_BIN} --config-dir {MCP_CONF_DIR} --state-dir {MCP_DATA} allowlist --fetch --nginx\n\
+ExecStart={MCP_BIN} --config-dir {MCP_CONF_DIR} --state-dir {MCP_DATA} allowlist --fetch --nginx --out {candidate}\n\
+ExecStartPost=+{BIN_DIR}/firstboot --plain mcp install-allowlist\n\
 ExecStartPost=+/bin/systemctl reload {NGINX_UNIT}\n\
-ReadWritePaths={MCP_CONF_DIR}\n\
+ReadWritePaths={MCP_DATA}\n\
 MemoryMax=64M\n\
 {hard}",
+        candidate = allowlist::CANDIDATE,
         hard = hardening("AF_UNIX AF_INET AF_INET6"),
     )
 }
@@ -345,6 +357,7 @@ fn mcp_proxy(indent: &str) -> String {
         "proxy_pass http://unix:/run/firstboot-mcp/mcp.sock;",
         "proxy_http_version 1.1;",
         "proxy_set_header Host $host;",
+        "proxy_set_header X-Forwarded-Host $host;",
         "proxy_set_header X-Real-IP $remote_addr;",
         "proxy_buffering off;",
         "proxy_read_timeout 70s;",
@@ -377,6 +390,7 @@ fn panel_location() -> String {
 \x20       proxy_pass http://unix:/run/firstboot-panel/panel.sock;\n\
 \x20       proxy_http_version 1.1;\n\
 \x20       proxy_set_header Host $host;\n\
+\x20       proxy_set_header X-Forwarded-Host $host;\n\
 \x20       proxy_set_header X-Real-IP $remote_addr;\n\
 \x20       proxy_set_header X-Forwarded-Proto $scheme;\n\
 \x20       proxy_buffering off;\n\
@@ -386,13 +400,23 @@ fn panel_location() -> String {
 }
 
 /// The panel on the VPN address: plain HTTP always (WireGuard encrypts it) and, with a certificate, HTTPS too.
-/// `default_server` makes this vhost answer every name on that address, so the placeholder of step 12 is not shown.
+/// The panel answers only to the VPN address and its own name. Any other `Host` (a DNS-rebinding page, a stray name)
+/// lands in a catch-all `default_server` that closes the connection (444), so the panel never sees it; the placeholder
+/// of step 12 (`server_name _`) is not reachable on that address either.
 pub fn render_panel_vhost(s: &Settings) -> String {
     let mut c = String::from(
         "# Written by FirstBoot (step 14). The panel and the local MCP endpoint: the VPN address only, never the public one.\n",
     );
+    let names = match &s.panel_tls {
+        Some(name) => format!("{} {name}", s.vpn),
+        None => s.vpn.to_string(),
+    };
     c.push_str(&format!(
-        "server {{\n    listen {vpn}:80 default_server;\n    server_name {vpn};\n    include snippets/firstboot-vpn-only.conf;\n    client_max_body_size 2m;\n",
+        "# Any other Host name: no answer.\nserver {{\n    listen {vpn}:80 default_server;\n    server_name firstboot-reject.invalid;\n    return 444;\n}}\n\n",
+        vpn = s.vpn
+    ));
+    c.push_str(&format!(
+        "server {{\n    listen {vpn}:80;\n    server_name {names};\n    include snippets/firstboot-vpn-only.conf;\n    client_max_body_size 2m;\n",
         vpn = s.vpn
     ));
     c.push_str(&mcp_locations("    ", false));
@@ -400,8 +424,9 @@ pub fn render_panel_vhost(s: &Settings) -> String {
     c.push_str("}\n");
     if let Some(name) = &s.panel_tls {
         let (h2_listen, h2_line) = listen_flags(s.nginx);
+        // The first server of the address is the default for any name that matches none, so the name is checked here too.
         c.push_str(&format!(
-            "\nserver {{\n    listen {vpn}:443 ssl{h2_listen};\n{h2_line}    server_name {name};\n    ssl_certificate {CERTS_DIR}/{name}/fullchain.pem;\n    ssl_certificate_key {CERTS_DIR}/{name}/privkey.pem;\n    include snippets/firstboot-vpn-only.conf;\n    include snippets/firstboot-hsts.conf;\n    client_max_body_size 2m;\n",
+            "\nserver {{\n    listen {vpn}:443 ssl{h2_listen};\n{h2_line}    server_name {name};\n    if ($host != {name}) {{ return 444; }}\n    ssl_certificate {CERTS_DIR}/{name}/fullchain.pem;\n    ssl_certificate_key {CERTS_DIR}/{name}/privkey.pem;\n    include snippets/firstboot-vpn-only.conf;\n    include snippets/firstboot-hsts.conf;\n    client_max_body_size 2m;\n",
             vpn = s.vpn
         ));
         c.push_str(&mcp_locations("    ", false));
@@ -428,7 +453,11 @@ server {{\n    listen 443 ssl{h2_listen};\n"
     ));
     if !s.allow_any {
         // The list is not for /authorize: the owner approves in the VPN panel, and a person's browser comes from anywhere.
-        c.push_str("    location = /mcp {\n        include /etc/firstboot/mcp/run/allow.conf;\n");
+        // nginx includes the list that root wrote after checking it, never a file the MCP user can write.
+        c.push_str(&format!(
+            "    location = /mcp {{\n        include {};\n",
+            allowlist::ROOT_LIST
+        ));
         c.push_str(&mcp_proxy("        "));
         c.push_str("        limit_req zone=fb_mcp burst=20 nodelay;\n    }\n");
         let rest = mcp_locations("    ", true);
@@ -858,8 +887,12 @@ impl Step for Server {
             .map(|t| t.trim().to_string())
             .filter(|_| owner(ctx).is_none())
         {
-            ctx.write_file(PANEL_TOKEN, &format!("{token}\n"), 0o600)?;
-            chown(ctx, "firstboot-panel:firstboot-panel", PANEL_TOKEN)?;
+            ctx.write_file_owned(
+                PANEL_TOKEN,
+                &format!("{token}\n"),
+                0o600,
+                "firstboot-panel:firstboot-panel",
+            )?;
         }
 
         // The registry of `firstboot mcp`, created once: root only, with a copy that the MCP server can read (the CLI keeps
@@ -872,17 +905,20 @@ impl Step for Server {
             ctx.write_file(MCP_REGISTRY, &text, 0o600)?;
         }
         if let Some(text) = ctx.read(MCP_REGISTRY)? {
-            if ctx.write_file(MCP_RUN_REGISTRY, &text, 0o640)? {
-                chown(ctx, "root:firstboot-mcp", MCP_RUN_REGISTRY)?;
-            }
+            ctx.write_file_owned(MCP_RUN_REGISTRY, &text, 0o640, "root:firstboot-mcp")?;
         }
-        if s.mcp_public.is_some() && !s.allow_any && ctx.read(MCP_ALLOW_CONF)?.is_none() {
-            ctx.write_file(
-                MCP_ALLOW_CONF,
-                "# Written by FirstBoot (step 14) until the first refresh of the vendor list: nobody is allowed.\ndeny all;\n",
-                0o644,
-            )?;
-            chown(ctx, "firstboot-mcp:firstboot-mcp", MCP_ALLOW_CONF)?;
+        if s.mcp_public.is_some() && !s.allow_any {
+            // The list nginx includes is written by root from what the MCP user produced; it starts as `deny all;`.
+            match allowlist::refresh(ctx) {
+                Ok(_) => {}
+                Err(e) => ctx.ui.line(
+                    Tag::Warn,
+                    "MCP address list",
+                    Some(&format!(
+                        "{e:#}; the list stays closed until the next refresh"
+                    )),
+                ),
+            }
         }
 
         if units_changed {
@@ -1154,13 +1190,41 @@ mod tests {
     }
 
     #[test]
+    fn the_panel_unit_lists_the_names_it_is_served_under() {
+        let plain = render_panel_unit(&settings_for_tests());
+        assert!(plain.contains(" --allowed-host 10.44.0.1\n"), "{plain}");
+        assert_eq!(plain.matches("--allowed-host").count(), 1);
+        let tls = render_panel_unit(&Settings {
+            panel_tls: Some("panel.example.org".into()),
+            ..settings_for_tests()
+        });
+        assert!(
+            tls.contains(" --allowed-host 10.44.0.1 --allowed-host panel.example.org\n"),
+            "{tls}"
+        );
+        let odd = render_panel_unit(&Settings {
+            panel_tls: Some("a b;rm".into()),
+            ..settings_for_tests()
+        });
+        assert_eq!(odd.matches("--allowed-host").count(), 1, "{odd}");
+    }
+
+    #[test]
+    fn the_panel_location_passes_the_real_client_address() {
+        let loc = panel_location();
+        assert!(loc.contains("proxy_set_header X-Real-IP $remote_addr;"));
+        assert!(render_panel_vhost(&settings_for_tests())
+            .contains("        proxy_set_header X-Real-IP $remote_addr;"));
+    }
+
+    #[test]
     fn a_hostile_host_name_never_reaches_the_unit_file() {
         let s = Settings {
             host: "evil\nExecStartPre=/bin/sh".into(),
             ..settings_for_tests()
         };
         let u = render_panel_unit(&s);
-        assert!(!u.contains("ExecStartPre") && u.contains("--host firstboot\n"));
+        assert!(!u.contains("ExecStartPre") && u.contains("--host firstboot --allowed-host"));
     }
 
     #[test]
@@ -1217,7 +1281,6 @@ mod tests {
     #[test]
     fn the_panel_vhost_is_vpn_only() {
         let v = render_panel_vhost(&settings_for_tests());
-        assert!(v.contains("listen 10.44.0.1:80 default_server;"));
         assert!(v.contains("include snippets/firstboot-vpn-only.conf;"));
         assert!(v.contains("proxy_pass http://unix:/run/firstboot-panel/panel.sock;"));
         assert!(
@@ -1247,6 +1310,78 @@ mod tests {
     }
 
     #[test]
+    fn the_panel_answers_only_to_its_own_names() {
+        let plain = render_panel_vhost(&settings_for_tests());
+        // one catch-all that closes the connection, one panel block that is not the default
+        assert_eq!(plain.matches("default_server").count(), 1, "{plain}");
+        let (catch_all, panel) = plain
+            .split_once("\nserver {\n    listen 10.44.0.1:80;")
+            .unwrap();
+        assert!(
+            catch_all.contains("listen 10.44.0.1:80 default_server;")
+                && catch_all.contains("return 444;")
+                && !catch_all.contains("proxy_pass"),
+            "{catch_all}"
+        );
+        assert!(panel.contains("server_name 10.44.0.1;") && panel.contains("proxy_pass"));
+        let tls = render_panel_vhost(&Settings {
+            panel_tls: Some("panel.example.org".into()),
+            ..settings_for_tests()
+        });
+        assert!(
+            tls.contains("server_name 10.44.0.1 panel.example.org;")
+                && tls.contains("if ($host != panel.example.org) { return 444; }"),
+            "{tls}"
+        );
+        assert_eq!(tls.matches("default_server").count(), 1, "{tls}");
+    }
+
+    #[test]
+    fn every_proxied_location_sets_the_forwarded_host() {
+        let s = Settings {
+            mcp_public: Some("mcp.example.org".into()),
+            panel_tls: Some("panel.example.org".into()),
+            ..settings_for_tests()
+        };
+        for text in [render_panel_vhost(&s), render_mcp_vhost(&s).unwrap()] {
+            assert_eq!(
+                text.matches("proxy_pass").count(),
+                text.matches("proxy_set_header X-Forwarded-Host $host;")
+                    .count(),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn nginx_includes_a_list_only_root_can_write() {
+        let s = Settings {
+            mcp_public: Some("mcp.example.org".into()),
+            ..settings_for_tests()
+        };
+        let v = render_mcp_vhost(&s).unwrap();
+        assert!(
+            v.contains("include /etc/firstboot/mcp/allow.root.conf;"),
+            "{v}"
+        );
+        assert!(
+            !v.contains("/mcp/run/"),
+            "nothing of the MCP user's folder is included"
+        );
+        let unit = render_allow_service();
+        assert!(
+            unit.contains("--out /var/lib/firstboot-mcp/allow.candidate.conf")
+                && unit.contains("ReadWritePaths=/var/lib/firstboot-mcp\n")
+                && !unit.contains("ReadWritePaths=/etc/firstboot"),
+            "{unit}"
+        );
+        // root checks the candidate before nginx reloads
+        let install = unit.find("mcp install-allowlist").unwrap();
+        let reload = unit.find("systemctl reload nginx").unwrap();
+        assert!(unit.contains("ExecStartPost=+") && install < reload);
+    }
+
+    #[test]
     fn the_public_mcp_vhost_exposes_only_the_documented_routes() {
         assert!(
             render_mcp_vhost(&settings_for_tests()).is_none(),
@@ -1266,7 +1401,9 @@ mod tests {
         assert!(
             v.contains("location / { return 404; }") && v.contains("client_max_body_size 64k;")
         );
-        assert!(v.contains("location = /mcp {\n        include /etc/firstboot/mcp/run/allow.conf;"));
+        assert!(
+            v.contains("location = /mcp {\n        include /etc/firstboot/mcp/allow.root.conf;")
+        );
         assert!(
             v.contains("^/(authorize|token|register|revoke)$")
                 && v.contains("oauth-(protected-resource")

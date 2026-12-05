@@ -116,7 +116,11 @@
 
   function exportCsv() {
     const head = 'time,device,domain,type,status,list,answer,upstream,ms';
-    const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    // A cell a spreadsheet would read as a formula gets a leading quote; the domains come from the network.
+    const esc = (v: unknown) => {
+      const s = String(v ?? '');
+      return `"${(/^[=+\-@\t\r]/.test(s) ? `'${s}` : s).replace(/"/g, '""')}"`;
+    };
     const body = rows.map((r) => [new Date(r.at * 1000).toISOString(), r.device_name, r.domain, r.type, r.status, r.list, r.answer, r.upstream, r.ms].map(esc).join(','));
     const a = document.createElement('a');
     a.href = URL.createObjectURL(new Blob([[head, ...body].join('\n')], { type: 'text/csv' }));

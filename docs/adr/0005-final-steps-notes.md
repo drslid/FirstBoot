@@ -80,8 +80,9 @@ are listed at the top of `final_steps.rs`.
    `listen ... default_server` settings for that port.
 7. **A `listen 10.44.0.1:80` next to a wildcard `listen 80` is not a second socket.** nginx serves it from the wildcard socket and
    picks the server by destination address, so `ss` does not show the VPN address (the audit that "the listener is bound only to
-   the VPN address" must look at nginx's configuration, not at `ss`). The panel vhost is `default_server` on that address so the
-   placeholder `503` of step 12 is never shown; step 12's admin file stays as it is.
+   the VPN address" must look at nginx's configuration, not at `ss`). The `default_server` on that address is a catch-all that answers
+   `444` to any `Host` that is not the VPN address or the panel's name (DNS rebinding never reaches the panel); the panel server
+   block itself is not the default. Step 12's admin placeholder (`server_name _`) is therefore never shown; its file stays as it is.
 8. **rust-embed in a debug build reads the UI from the build machine's disk.** A debug `firstboot-server` pushed to another machine
    answers `404 not found` on `/` (the API works). Install the release binary.
 9. **The panel prints its own setup token to the journal** when it makes one. The step makes the token first (64 hex digits, in a file the

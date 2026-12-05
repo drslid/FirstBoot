@@ -121,7 +121,7 @@ Every entry the internet can reach, with **why** it is open and **what guards it
 
 <div class="screenshot"><Image src={addresses} alt="Blocked addresses with why and until when, and trusted addresses that are never banned" widths={[640, 960, 1440]} sizes="(min-width: 50rem) 50rem, 100vw" /></div>
 
-The addresses CrowdSec blocks, each with the reason and when the ban ends, and **Unblock**. You can **Block an address** for a time. **Trusted addresses** are never banned: yours at install time is listed first. You can add an office or a home network.
+The addresses CrowdSec blocks, each with the reason and when the ban ends, and **Unblock**. You can **Block an address** for a time. **Trusted addresses** are never banned: yours at install time is listed first. You can add an office or a home network. A block or a trust covers one address or a network no wider than a /24 (IPv4) or a /64 (IPv6).
 
 ### Check: the security check
 
@@ -185,14 +185,14 @@ Use the arrow keys to move, `Enter` to choose and `Esc` to close.
 
 ## Undo instead of "are you sure?"
 
-Reversible actions happen at once, and a bar offers **Undo** for 10 seconds. A confirmation dialog appears only for what cannot be undone: changing the profile, and removing a user. Undo calls `firstboot undo`, which puts back the file FirstBoot changed last.
+Reversible actions happen at once, and a bar offers **Undo** for 10 seconds. Undo runs the opposite action: it unblocks an address you just blocked, stops trusting one you just trusted, takes back a rule, resumes ad blocking, puts a list or an app's exposure back as it was. It never calls `firstboot undo`, which restores whichever file FirstBoot changed last and which the helper refuses a panel to run. What has no clean opposite offers no Undo and asks first instead: revoking a device or an AI assistant, removing a list, applying a security fix, changing the profile and removing a user. A network you block or trust is at most a /24 (IPv4) or a /64 (IPv6).
 
 ## Roles
 
 | Role | Can do |
 |---|---|
 | **owner** | Everything. Only an owner manages users, invites people and reads the audit log. The last owner cannot be demoted or removed. |
-| **deployer** | Deploy, update, roll back and read the logs of the apps it was given, and nothing else: no devices, no defence settings, no domains, no updates of the server. |
+| **deployer** | Deploy (from the catalogue or an image), update, roll back and read the details and logs of the apps it was given, and nothing else: no devices, no defence settings, no domains, no updates of the server. It cannot make an app public, give it a domain or paste a compose file; those are for owners. An app it has no grant for does not exist as far as it can tell. |
 | **viewer** | Look at everything, change nothing. |
 
 An invitation lets a person choose a password and pair an authenticator app. A password has at least 12 characters, and a sign-in needs the 6-digit code. Five wrong attempts lock an account for 15 minutes.

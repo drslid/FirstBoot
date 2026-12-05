@@ -45,7 +45,7 @@ Neither the panel nor the MCP server runs as root, and neither holds a capabilit
 | Who may connect | the group `firstboot-helper`, which holds only the two service users |
 | Identity | the user id of the peer (`SO_PEERCRED`), mapped to `panel` or `mcp`; anyone else, root included, is refused |
 | What it runs | `firstboot --json --plain <words>` as root, with no shell, a cleared environment (only `PATH` and `LANG=C`) and a fixed working folder with nothing in it |
-| Allowlist | a table in code, one list per identity: 57 entries for the panel, 24 for the MCP server (a strict subset, checked by a test) |
+| Allowlist | a table in code, one list per identity: 57 entries for the panel, 23 for the MCP server (a strict subset, checked by a test) |
 | Words | every word must fit its shape (names, domains, addresses, ports, durations, image references); `--flag=value`, short flags, `--root`, `--answers`, `--allow-unsafe` and `--ignore-memory` are on no list |
 | Never allowed | `setup`, `lockdown`, `domain`, `cert`, `ssh`, `doctor`, `app remove`, `app shell`, `backup restore` and anything not listed |
 | Limits | 60 s per command, 900 s for deploys, updates, rollbacks and backups; 4 commands at once and one change per command group; 1 MiB of output |

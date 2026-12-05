@@ -14,7 +14,8 @@ pub fn vhost_path(app: &str) -> String {
 }
 
 pub fn has_cert(cx: &Cx, domain: &str) -> bool {
-    cx.exists(&format!("{CERT_DIR}/{domain}/fullchain.pem"))
+    crate::util::valid_domain(domain)
+        && cx.exists(&format!("{CERT_DIR}/{domain}/fullchain.pem"))
         && cx.exists(&format!("{CERT_DIR}/{domain}/privkey.pem"))
 }
 
@@ -59,6 +60,9 @@ fn render(cx: &Cx, app: &str, domains: &[String], upstream: &str) -> Result<Stri
 /// Writes the sites for an app's names and reloads nginx after `nginx -t`, then asks for the certificates that are
 /// missing (HTTP-01 through port 80, by FirstBoot's own ACME client) and switches those names to HTTPS.
 pub fn attach(cx: &mut Cx, app: &str, domains: &[String], upstream: &str) -> Result<Applied> {
+    if let Some(bad) = domains.iter().find(|d| !crate::util::valid_domain(d)) {
+        anyhow::bail!("`{bad}` is not a domain name");
+    }
     let path = vhost_path(app);
     let text = render(cx, app, domains, upstream)?;
     cx.write(&path, &text, 0o644)?;

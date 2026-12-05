@@ -47,19 +47,11 @@ pub type BackendResult<T> = Result<T, BackendError>;
 
 pub struct Outcome {
     pub data: Value,
-    /// Set when the change can be undone: the key of the text the panel shows next to Undo.
-    pub undo: Option<&'static str>,
 }
 
 impl Outcome {
     pub fn done(data: Value) -> Self {
-        Self { data, undo: None }
-    }
-    pub fn undoable(data: Value, label: &'static str) -> Self {
-        Self {
-            data,
-            undo: Some(label),
-        }
+        Self { data }
     }
 }
 
@@ -67,8 +59,6 @@ pub trait Backend: Send + Sync + 'static {
     fn name(&self) -> &'static str;
     fn query(&self, q: &Query) -> BackendResult<Value>;
     fn act(&self, a: &Action) -> BackendResult<Outcome>;
-    /// Undo the last reversible change (`firstboot undo`).
-    fn undo(&self) -> BackendResult<()>;
 }
 
 #[derive(Debug, Clone, Default)]
@@ -123,7 +113,44 @@ pub enum Query {
     McpClients,
 }
 
+impl QueryFilter {
+    fn validate(&self) -> BackendResult<()> {
+        for v in [&self.device, &self.status, &self.kind, &self.list]
+            .into_iter()
+            .flatten()
+        {
+            check_id(v)?;
+        }
+        match &self.text {
+            Some(t) if t.chars().count() > 200 || t.chars().any(char::is_control) => {
+                Err(BackendError::Invalid("that search is not valid".into()))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 impl Query {
+    /// The same strict schema as [`Action::validate`], for what a read takes from the URL.
+    pub fn validate(&self) -> BackendResult<()> {
+        match self {
+            Self::App { name } | Self::AppLogs { name, .. } => check_name(name),
+            Self::DeviceActivity { id } => check_id(id),
+            Self::QueryLog(f) => f.validate(),
+            Self::Stats { range, device } => {
+                if !matches!(range.as_str(), "24h" | "7d" | "30d") {
+                    return Err(BackendError::Invalid("range must be 24h, 7d or 30d".into()));
+                }
+                device.as_deref().map_or(Ok(()), check_id)
+            }
+            Self::Why { domain, device } => {
+                check_domain(domain)?;
+                device.as_deref().map_or(Ok(()), check_id)
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// The deployer role sees apps and logs; a viewer sees everything but changes nothing.
     pub fn allowed_for(&self, role: Role) -> bool {
         match role {
@@ -226,6 +253,12 @@ pub enum Action {
     RuleRemove {
         id: String,
     },
+    /// Takes back an allow or deny rule by its domain: what Undo does after adding one. Only
+    /// the panel builds it, never a request.
+    RuleRevert {
+        kind: String,
+        domain: String,
+    },
     ExposureSet {
         id: String,
         open: bool,
@@ -290,15 +323,86 @@ impl Action {
     }
 
     /// Whether a deployer may take it (once the grant is checked). Hiding or exposing an app
-    /// is a domain and defence matter, so it stays with the owner.
+    /// is a domain and defence matter, so it stays with the owner, whether it is its own
+    /// action or an option of a deployment.
     pub fn deployer_ok(&self) -> bool {
-        matches!(
-            self,
-            Self::AppDeploy(_)
-                | Self::AppUpdate { .. }
-                | Self::AppRollback { .. }
-                | Self::AppRestart { .. }
-        )
+        self.owner_only_option().is_none()
+            && matches!(
+                self,
+                Self::AppDeploy(_)
+                    | Self::AppUpdate { .. }
+                    | Self::AppRollback { .. }
+                    | Self::AppRestart { .. }
+            )
+    }
+
+    /// Why a deployer cannot send this deployment even for an app it holds a grant for.
+    /// Pasted compose files wait for the CLI's allow-list of what a compose file may ask for.
+    pub fn owner_only_option(&self) -> Option<&'static str> {
+        let Self::AppDeploy(d) = self else {
+            return None;
+        };
+        if d.public || d.domain.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            Some("Making an app public or giving it a domain is for owners.")
+        } else if d.source == "compose" {
+            Some(
+                "Deploying a pasted compose file is for owners. Use a catalogue entry or an image.",
+            )
+        } else {
+            None
+        }
+    }
+
+    /// What the panel offers as Undo after this action succeeded: the text key and the
+    /// opposite action, which runs through the same checks as any other. `firstboot undo`
+    /// restores whatever was changed last, installer files included, so the panel never calls
+    /// it. What has no clean opposite (a revoked device, a removed list or rule, an address
+    /// taken off a list, a fix, a revoked client) offers nothing and the screen asks first.
+    pub fn undo_offer(&self) -> Option<(&'static str, Action)> {
+        Some(match self {
+            Self::AppExposure { name, public } => (
+                if *public { "app_exposed" } else { "app_hidden" },
+                Self::AppExposure {
+                    name: name.clone(),
+                    public: !public,
+                },
+            ),
+            Self::BlockingPause { .. } => ("blocking_paused", Self::BlockingResume),
+            Self::ListToggle { id, enabled } => (
+                "list_toggled",
+                Self::ListToggle {
+                    id: id.clone(),
+                    enabled: !enabled,
+                },
+            ),
+            Self::RuleAdd { kind, domain, .. } => (
+                "rule_added",
+                Self::RuleRevert {
+                    kind: kind.clone(),
+                    domain: domain.clone(),
+                },
+            ),
+            Self::ExposureSet { id, open } => (
+                if *open { "port_opened" } else { "port_closed" },
+                Self::ExposureSet {
+                    id: id.clone(),
+                    open: !open,
+                },
+            ),
+            Self::BanAdd { address, .. } => (
+                "ban_added",
+                Self::BanRemove {
+                    address: address.clone(),
+                },
+            ),
+            Self::TrustAdd { address, .. } => (
+                "trust_added",
+                Self::TrustRemove {
+                    address: address.clone(),
+                },
+            ),
+            _ => return None,
+        })
     }
 
     /// One short line for the audit log. Never carries a secret or a pasted file.
@@ -340,6 +444,7 @@ impl Action {
             Self::ListsRefresh => "block.lists.refresh".into(),
             Self::RuleAdd { kind, domain, .. } => format!("block.{kind} {domain}"),
             Self::RuleRemove { id } => format!("block.rule.remove {id}"),
+            Self::RuleRevert { kind, domain } => format!("block.{kind}.remove {domain}"),
             Self::ExposureSet { id, open } => {
                 format!("ports.{} {id}", if *open { "open" } else { "close" })
             }
@@ -439,6 +544,12 @@ impl Action {
                     _ => bad("give a URL or a catalogue entry"),
                 }
             }
+            Self::RuleRevert { kind, domain } => {
+                if !matches!(kind.as_str(), "allow" | "deny") {
+                    return bad("kind must be allow or deny");
+                }
+                check_domain(domain)
+            }
             Self::RuleAdd {
                 kind,
                 domain,
@@ -461,19 +572,21 @@ impl Action {
                 minutes,
                 reason,
             } => {
-                check_address(address)?;
+                check_address_narrow(address)?;
                 if !matches!(*minutes, 1..=525_600) {
                     return bad("ban must last 1 minute to 1 year");
                 }
                 reason.as_deref().map_or(Ok(()), check_label)
             }
-            Self::BanRemove { address } | Self::TrustRemove { address } => check_address(address),
+            Self::BanRemove { address } | Self::TrustRemove { address } => {
+                check_address_listed(address)
+            }
             Self::TrustAdd {
                 address,
                 reason,
                 days,
             } => {
-                check_address(address)?;
+                check_address_narrow(address)?;
                 if matches!(days, Some(0) | Some(3651..)) {
                     return bad("duration out of range");
                 }
@@ -523,8 +636,10 @@ pub fn check_name(s: &str) -> BackendResult<()> {
 }
 
 pub fn check_id(s: &str) -> BackendResult<()> {
+    // No leading dash: an identifier must never read as an option of the command it is given to.
     let ok = !s.is_empty()
         && s.len() <= 64
+        && !s.starts_with('-')
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
     ok.then_some(())
@@ -572,6 +687,21 @@ pub fn check_url(s: &str) -> BackendResult<()> {
 
 /// An IPv4 or IPv6 address, or a network in CIDR form.
 pub fn check_address(s: &str) -> BackendResult<()> {
+    check_address_min(s, 0, 0)
+}
+
+/// What may be banned or trusted from the panel: one address, or a network no wider than
+/// a /24 (IPv4) or a /64 (IPv6). The helper enforces the same limit.
+pub fn check_address_narrow(s: &str) -> BackendResult<()> {
+    check_address_min(s, 24, 64)
+}
+
+/// What may be taken off the lists: networks down to a /16 (IPv4) or a /32 (IPv6).
+pub fn check_address_listed(s: &str) -> BackendResult<()> {
+    check_address_min(s, 16, 32)
+}
+
+fn check_address_min(s: &str, min_v4: u8, min_v6: u8) -> BackendResult<()> {
     let (ip, prefix) = match s.split_once('/') {
         Some((ip, p)) => (ip, Some(p)),
         None => (s, None),
@@ -579,10 +709,25 @@ pub fn check_address(s: &str) -> BackendResult<()> {
     let parsed: IpAddr = ip
         .parse()
         .map_err(|_| BackendError::Invalid("not an IP address".into()))?;
+    if parsed.is_unspecified() {
+        return Err(BackendError::Invalid("not an IP address".into()));
+    }
     if let Some(p) = prefix {
-        let max = if parsed.is_ipv4() { 32 } else { 128 };
-        if !p.parse::<u8>().is_ok_and(|p| p <= max) {
-            return Err(BackendError::Invalid("not a valid network prefix".into()));
+        let (min, max) = if parsed.is_ipv4() {
+            (min_v4, 32)
+        } else {
+            (min_v6, 128)
+        };
+        let digits = !p.is_empty() && p.len() <= 3 && p.bytes().all(|b| b.is_ascii_digit());
+        match p.parse::<u8>() {
+            Ok(n) if digits && n <= max && n >= min => {}
+            Ok(n) if digits && n <= max => {
+                return Err(BackendError::Invalid(format!(
+                    "a network is no wider than /{min_v4} (IPv4) or /{min_v6} (IPv6), \
+                     not /{n}"
+                )))
+            }
+            _ => return Err(BackendError::Invalid("not a valid network prefix".into())),
         }
     }
     Ok(())
@@ -601,6 +746,23 @@ mod tests {
         assert!(check_address("2001:db8::/32").is_ok());
         assert!(check_address("203.0.113.9/40").is_err());
         assert!(check_address("example.com").is_err());
+        // what may be banned or trusted: one address, or a network of at most a /24 or a /64
+        for ok in ["203.0.113.9", "203.0.113.0/24", "2001:db8:1:2::/64", "::1"] {
+            assert!(check_address_narrow(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "203.0.0.0/16",
+            "0.0.0.0/0",
+            "2001:db8::/32",
+            "0.0.0.0",
+            "::",
+            "203.0.113.0/+24",
+            "203.0.113.0/",
+        ] {
+            assert!(check_address_narrow(bad).is_err(), "{bad}");
+        }
+        assert!(check_address_listed("198.51.0.0/16").is_ok());
+        assert!(check_address_listed("198.51.0.0/15").is_err());
         assert!(check_domain("ads.example.net").is_ok());
         assert!(check_domain("a b.example").is_err());
         assert!(check_url("http://lists.example/a.txt").is_err());

@@ -41,9 +41,10 @@ in step. The safety comes from the list below, not from the shape of the request
   `--ignore-memory`, `--from-file` and short flags are on no list. `setup`, `uninstall`, `self-update`, `lockdown`,
   `domain`, `cert`, `ssh`, `doctor`, `app remove|shell|env|follow`, `backup restore|targets add`, `update policy` and
   everything else not listed are refused. `update apply|rollback` always name a component and never `firstboot`.
-- **Two lists.** The panel's has 57 entries. The MCP server's has 24 and is a subset (a unit test checks it): no
+- **Two lists.** The panel's has 57 entries. The MCP server's has 23 and is a subset (a unit test checks it): no
   `--reveal`, no standard input, no compose file, no `vpn qr|level`, `app hide|expose`, block lists and rules, `ports open|close`,
-  `check --fix`, `update rollback`, `backup test`, `alert`, `profile`, `mcp revoke`, `undo`, `ban remove`, `trust remove`.
+  `check --fix`, `update rollback`, `backup test`, `alert`, `profile`, `mcp revoke`, `undo`, `ban remove`, `trust add|remove`.
+  `ban add` stays on the MCP list in a narrower form: one address (no range), `--for` always given, at most 24 hours.
 - **Running.** `firstboot --json --plain <words>` as root, no shell, environment cleared except `PATH` and `LANG=C`,
   started in `/run/firstboot` (a folder with nothing but the socket in it, so that a relative word such as `etc/passwd`
   can never name a Compose file: `app deploy <source>` takes a file when one exists), standard input only where the
@@ -87,7 +88,8 @@ on `lo` faked; the owner created with `.sandbox/panel-owner.py`):
 - Refused with exit 4 and nothing run: `setup`, `status --root /x`; the same request from uid 0 and from a user that is in
   the group but is not an identity (`ubuntu`, added to the group for the test); a user outside the group cannot even
   connect (the client says "helper unavailable", exit 127).
-- As `firstboot-mcp`: `vpn add Phone --reveal` and `ports open ...` refused (4), `status` and `trust add` work.
+- As `firstboot-mcp`: `vpn add Phone --reveal` and `ports open ...` refused (4), `status` works. `trust add`, a `ban add` of a
+  range, and a `ban add` without `--for` or with more than 24 hours are refused (4).
 - `trust add 192.0.2.7 --for 30d` as the panel user wrote `/etc/firstboot/exceptions.json` (root, as the CLI does).
   CrowdSec is not installed in this sandbox, so the command ends with the warning and exit 1; the file is what changed.
   `cscli allowlists` was **not** checked.

@@ -135,12 +135,16 @@ pub fn parse_document(cfg: &Config, url: &Url, body: &[u8]) -> Result<ClientInfo
         client_id: url.as_str().to_string(),
         name,
         redirect_uris,
+        created_at: None,
     })
 }
 
-/// A name shown on the consent page: printable, short.
+/// A name shown on the consent page: printable, short, no invisible or direction-changing characters.
 pub fn sanitize_name(s: &str) -> String {
-    let cleaned: String = s.chars().filter(|c| !c.is_control()).collect();
+    let cleaned: String = s
+        .chars()
+        .filter(|c| !c.is_control() && !crate::validate::is_format_char(*c))
+        .collect();
     crate::util::truncate_chars(cleaned.trim(), 80)
 }
 

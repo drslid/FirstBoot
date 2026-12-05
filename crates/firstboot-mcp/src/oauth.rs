@@ -19,8 +19,10 @@ use url::Url;
 use crate::cimd::{self, CimdError};
 use crate::config::{Scope, ScopeSet};
 use crate::jwt::Claims;
+use crate::standing::{self, Refusal};
 use crate::state::{AppState, ClientInfo, CodeRecord, PendingAuth};
 use crate::store::{ClientRecord, GrantRecord, RefreshError};
+use crate::users::AuthError;
 use crate::{redirect, util};
 
 type St = State<Arc<AppState>>;
@@ -35,6 +37,29 @@ pub fn client_ip(h: &HeaderMap) -> String {
         .and_then(|v| v.trim().parse::<std::net::IpAddr>().ok())
         .map(|ip| ip.to_string())
         .unwrap_or_else(|| "local".into())
+}
+
+/// How a user name appears in the audit log. A name that is not a user may be a password pasted
+/// into the wrong field, so only a short hash of it is written.
+fn audit_user(st: &AppState, submitted: &str) -> String {
+    match st.users.lookup(submitted) {
+        Ok(Some(_)) => util::truncate_chars(submitted, 64),
+        _ => format!(
+            "unknown:{}",
+            &util::sha256_hex(submitted.to_lowercase().as_bytes())[..12]
+        ),
+    }
+}
+
+/// "3 minutes ago", "2 days ago".
+fn ago(secs: u64) -> String {
+    let (n, unit) = match secs {
+        0..=59 => return "just now".to_string(),
+        60..=3599 => (secs / 60, "minute"),
+        3600..=86_399 => (secs / 3600, "hour"),
+        _ => (secs / 86_400, "day"),
+    };
+    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
 }
 
 fn json_response(status: StatusCode, body: Value) -> Response {
@@ -135,6 +160,7 @@ pub async fn resolve_client(st: &AppState, client_id: &str) -> Result<ClientInfo
                 client_id: c.client_id,
                 name: c.client_name,
                 redirect_uris: c.redirect_uris,
+                created_at: Some(c.created_at),
             }),
             _ => Err("unknown client"),
         }
@@ -143,7 +169,7 @@ pub async fn resolve_client(st: &AppState, client_id: &str) -> Result<ClientInfo
 
 pub async fn register(State(st): St, headers: HeaderMap, body: Bytes) -> Response {
     let ip = client_ip(&headers);
-    if !st.reg_limiter.allow(&ip) {
+    if !st.reg_limiter.allow(&ip) || !st.reg_global_limiter.allow("all") {
         return oauth_error(
             StatusCode::TOO_MANY_REQUESTS,
             "temporarily_unavailable",
@@ -176,6 +202,13 @@ pub async fn register(State(st): St, headers: HeaderMap, body: Bytes) -> Respons
     for u in uris {
         match u.as_str() {
             Some(s) if redirect::allowed(&st.cfg, s) => redirect_uris.push(s.to_string()),
+            Some(s) if redirect::is_chatgpt_callback_uri(s) => {
+                return oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_redirect_uri",
+                    "this ChatGPT callback address is not enabled on this server: use https://chatgpt.com/connector_platform_oauth_redirect, or ask the owner to allow this exact address",
+                )
+            }
             _ => {
                 return oauth_error(
                     StatusCode::BAD_REQUEST,
@@ -247,7 +280,7 @@ pub async fn register(State(st): St, headers: HeaderMap, body: Bytes) -> Respons
                     "could not store the client",
                 );
             }
-            st.audit.log("client_registered", json!({"client_id": rec.client_id, "client": name, "ip": ip, "redirect_uris": redirect_uris}));
+            st.audit.log_public("client_registered", &ip, json!({"client_id": rec.client_id, "client": name, "ip": ip, "redirect_uris": redirect_uris}));
             rec
         }
     };
@@ -384,8 +417,9 @@ pub async fn authorize_get(State(st): St, headers: HeaderMap, uri: axum::http::U
     let client = match resolve_client(&st, client_id).await {
         Ok(c) => c,
         Err(m) => {
-            st.audit.log(
+            st.audit.log_public(
                 "authorize_refused",
+                &ip,
                 json!({"why": m, "client_id": client_id, "ip": ip}),
             );
             return error_page(
@@ -398,8 +432,9 @@ pub async fn authorize_get(State(st): St, headers: HeaderMap, uri: axum::http::U
         .get("redirect_uri")
         .filter(|r| redirect::matches(&client.redirect_uris, r))
     else {
-        st.audit.log(
+        st.audit.log_public(
             "authorize_refused",
+            &ip,
             json!({"why": "redirect_uri", "client_id": client_id, "ip": ip}),
         );
         return error_page(
@@ -436,6 +471,10 @@ pub async fn authorize_get(State(st): St, headers: HeaderMap, uri: axum::http::U
         .any(|s| s == "offline_access");
 
     let id = util::random_token::<24>("");
+    // Shown on the page. It is a hint, not a proof: a client that registers with the same name and
+    // addresses is given the same client ID, and the vendors' metadata documents are shared by every
+    // customer, so a known client is not trusted more: the owner confirms every request.
+    let known_client = st.clients.has_grant(&client.client_id);
     {
         let mut m = st.pending.lock().unwrap();
         m.retain(|_, p| p.created.elapsed() < PENDING_TTL);
@@ -455,12 +494,15 @@ pub async fn authorize_get(State(st): St, headers: HeaderMap, uri: axum::http::U
                 requested,
                 offline,
                 created: Instant::now(),
+                started_at: util::now(),
+                known_client,
             },
         );
     }
-    st.audit.log(
+    st.audit.log_public(
         "authorize_started",
-        json!({"client_id": client.client_id, "client": client.name, "ip": ip}),
+        &ip,
+        json!({"client_id": client.client_id, "client": client.name, "redirect_uri": redirect_uri, "known_client": known_client, "ip": ip}),
     );
     let p = st.pending.lock().unwrap();
     let pending = p.get(&id).expect("just inserted");
@@ -475,10 +517,16 @@ fn consent(
     status: StatusCode,
 ) -> Response {
     let nonce = util::random_token::<12>("");
-    let host = Url::parse(&p.redirect_uri)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_string))
-        .unwrap_or_default();
+    let now = util::now();
+    let registered = match p.client.created_at {
+        Some(t) => format!("{} ({})", util::rfc3339(t), ago(now.saturating_sub(t))),
+        None => "not registered here: described by the document at its client ID".to_string(),
+    };
+    let history = if p.known_client {
+        "You approved an app with this client ID before."
+    } else {
+        "Nothing with this client ID was ever approved on this server: it is new."
+    };
     let mut boxes = String::new();
     for s in Scope::ALL {
         let checked = if s == Scope::Read {
@@ -508,10 +556,20 @@ fn consent(
     let body = format!(
         "<p class=\"boot\"><span class=\"tag ok\">[ OK ]</span> FirstBoot<span class=\"cursor\">▍</span></p>\
 <h1>Connect \"{name}\" to your server</h1>\
-<p>This assistant asks to use the FirstBoot server at <b>{issuer}</b>. After you allow it, it returns to <b class=\"mono\">{host}</b>.</p>\
+<p>An app that calls itself \"{name}\" (it chose that name, FirstBoot cannot check it) asks to use the FirstBoot server at <b>{issuer}</b>.</p>\
+<dl>\
+<dt>After you allow it, the code goes to</dt><dd class=\"mono\">{redirect}</dd>\
+<dt>Client ID</dt><dd class=\"mono\">{client_id}</dd>\
+<dt>Registered</dt><dd>{registered}</dd>\
+<dt>History</dt><dd>{history}</dd>\
+<dt>This request reached the server</dt><dd>{started} ({started_ago})</dd>\
+</dl>\
 {err}\
 <form method=\"post\" action=\"/authorize\" autocomplete=\"off\">\
 <input type=\"hidden\" name=\"req\" value=\"{id}\">\
+<fieldset class=\"warn\"><legend>Check before you allow</legend>\
+<p>Allow this only if you started it yourself, just now, from the assistant you use (for example by adding FirstBoot as a connector). If someone sent you this page, or you did not click anything, press Deny: whoever controls that app would get access to this server.</p>\
+<label><input type=\"checkbox\" name=\"confirm\" value=\"yes\" required> I started this connection myself, just now, and I recognise the address above.</label></fieldset>\
 <fieldset><legend>What it may do</legend>{boxes}<p class=\"muted\">Reading is always included. Pick more only if you want the assistant to change things. Changes to access and the firewall still need your approval each time.</p></fieldset>\
 <fieldset><legend>Sign in with your FirstBoot panel account</legend>\
 <label>User name<input name=\"username\" type=\"text\" autocomplete=\"username\" required maxlength=\"64\"></label>\
@@ -523,7 +581,11 @@ fn consent(
 <p class=\"muted\">You can end this access at any time: <span class=\"mono\">firstboot mcp clients</span> and <span class=\"mono\">firstboot mcp revoke</span>, or in the panel.</p>",
         name = util::html_escape(&p.client.name),
         issuer = util::html_escape(&st.cfg.issuer()),
-        host = util::html_escape(&host),
+        redirect = util::html_escape(&p.redirect_uri),
+        client_id = util::html_escape(&p.client.client_id),
+        registered = util::html_escape(&registered),
+        started = util::rfc3339(p.started_at),
+        started_ago = ago(now.saturating_sub(p.started_at)),
     );
     page(status, &nonce, &body)
 }
@@ -566,8 +628,9 @@ pub async fn authorize_post(State(st): St, headers: HeaderMap, body: Bytes) -> R
     };
     if get("action") == Some("deny") {
         st.pending.lock().unwrap().remove(req);
-        st.audit.log(
+        st.audit.log_public(
             "authorize_denied",
+            &ip,
             json!({"client_id": client_id, "client": client_name, "ip": ip}),
         );
         return error_redirect(
@@ -589,16 +652,29 @@ pub async fn authorize_post(State(st): St, headers: HeaderMap, body: Bytes) -> R
             ),
         }
     };
-    // Sign-in attempts are limited per address and per user name, whatever the outcome.
-    let throttled = !st.login_limiter.allow(&format!("ip:{ip}"))
-        || !st
-            .login_limiter
-            .allow(&format!("user:{}", username.to_lowercase()));
-    if throttled {
-        st.audit
-            .log("login_throttled", json!({"user": username, "ip": ip}));
+    // Whoever approves says that they started this connection. This costs no sign-in attempt.
+    if get("confirm") != Some("yes") {
         return attempt(
-            "Too many attempts. Wait a few minutes.",
+            "Tick the box to confirm that you started this connection yourself, or press Deny.",
+            StatusCode::BAD_REQUEST,
+        );
+    }
+    // Sign-in attempts are limited per address, per user name and overall, whatever the outcome.
+    let (ip_key, user_key) = (
+        format!("ip:{ip}"),
+        format!("user:{}", username.to_lowercase()),
+    );
+    let throttled = !st.login_global_limiter.allow("all")
+        || !st.login_limiter.allow(&ip_key)
+        || !st.login_limiter.allow(&user_key);
+    if throttled {
+        st.audit.log_public(
+            "login_throttled",
+            &ip,
+            json!({"user": audit_user(&st, &username), "ip": ip}),
+        );
+        return attempt(
+            "Too many attempts. Try again later.",
             StatusCode::TOO_MANY_REQUESTS,
         );
     }
@@ -613,14 +689,38 @@ pub async fn authorize_post(State(st): St, headers: HeaderMap, body: Bytes) -> R
             st2.users.verify(&user_name, &password, &totp, util::now())
         })
         .await
-        .unwrap_or(Err(crate::users::AuthError::Unavailable))
+        .unwrap_or(Err(AuthError::Unavailable))
     };
     let user = match verified {
-        Ok(u) => u,
-        Err(_) => {
-            st.audit.log(
+        Ok(u) => {
+            // A sign-in that worked is no guessing: give back what it took from the limits.
+            st.login_global_limiter.refund("all");
+            st.login_limiter.refund(&ip_key);
+            st.login_limiter.refund(&user_key);
+            u
+        }
+        Err(AuthError::Locked { retry_after }) => {
+            st.audit.log_public(
+                "login_throttled",
+                &ip,
+                json!({"user": audit_user(&st, &username), "client_id": client_id, "ip": ip, "locked_seconds": retry_after}),
+            );
+            return attempt(
+                "Too many attempts. Try again later.",
+                StatusCode::TOO_MANY_REQUESTS,
+            );
+        }
+        Err(AuthError::Unavailable) => {
+            return attempt(
+                "Sign-in is not available right now. Try again later.",
+                StatusCode::SERVICE_UNAVAILABLE,
+            );
+        }
+        Err(AuthError::Invalid) => {
+            st.audit.log_public(
                 "login_failed",
-                json!({"user": username, "client_id": client_id, "ip": ip}),
+                &ip,
+                json!({"user": audit_user(&st, &username), "client_id": client_id, "ip": ip}),
             );
             st.note_denied();
             return attempt(
@@ -659,6 +759,7 @@ pub async fn authorize_post(State(st): St, headers: HeaderMap, body: Bytes) -> R
             scopes: scopes.clone(),
             user: user.username.clone(),
             role: user.role,
+            cred_version: user.cred_version.clone(),
             expires: util::now() + st.cfg.code_ttl,
         },
     );
@@ -792,8 +893,9 @@ fn code_grant(st: &AppState, p: &HashMap<String, String>, client_id: &str, ip: &
             .get(code.as_str())
             .map(|(g, _)| g.clone());
         if let Some(g) = reused {
-            st.clients.revoke_grant(&g);
-            st.audit.log("code_reuse", json!({"grant": g, "ip": ip}));
+            if st.clients.revoke_grant(&g) {
+                st.audit.log("code_reuse", json!({"grant": g, "ip": ip}));
+            }
         }
         return invalid("the code is not valid");
     };
@@ -807,7 +909,7 @@ fn code_grant(st: &AppState, p: &HashMap<String, String>, client_id: &str, ip: &
         )
     {
         st.audit
-            .log("pkce_failed", json!({"client_id": client_id, "ip": ip}));
+            .log_public("pkce_failed", ip, json!({"client_id": client_id, "ip": ip}));
         return invalid("the code_verifier does not match");
     }
     let grant = GrantRecord {
@@ -824,6 +926,7 @@ fn code_grant(st: &AppState, p: &HashMap<String, String>, client_id: &str, ip: &
         refresh_current: None,
         refresh_previous: vec![],
         refresh_expires_at: 0,
+        cred_version: Some(rec.cred_version.clone()),
     };
     let grant_id = grant.grant_id.clone();
     let refresh = match st.clients.create_grant(grant, st.cfg.refresh_ttl) {
@@ -867,6 +970,28 @@ fn refresh_grant(
             "refresh_token is required",
         );
     };
+    // Same check as on every request, before the token is rotated: a refresh must not outlive the
+    // standing of the user (and a refusal because users.json is unreadable must not cost the
+    // client its token).
+    if let Some(grant) = st.clients.grant_for_refresh(presented, client_id) {
+        match standing::enforce(st, &grant, ip) {
+            Ok(()) => {}
+            Err(Refusal::Revoked(_)) => {
+                return oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_grant",
+                    "the refresh token is not valid",
+                )
+            }
+            Err(Refusal::Unavailable) => {
+                return oauth_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "temporarily_unavailable",
+                    "try again later",
+                )
+            }
+        }
+    }
     match st
         .clients
         .rotate_refresh(presented, client_id, st.cfg.refresh_ttl)
@@ -969,7 +1094,9 @@ main{max-width:34rem;margin:0 auto;padding:2rem 1.25rem}h1{font-size:1.35rem;mar
 fieldset{border:1px solid #22312A;background:#101814;border-radius:10px;margin:1rem 0;padding:1rem}legend{padding:0 .4rem;color:#8FA398}\
 label{display:block;margin:.6rem 0}label.scope{margin:.5rem 0}input[type=text],input[type=password]{display:block;width:100%;box-sizing:border-box;margin-top:.25rem;padding:.6rem;background:#16201B;color:#E7F0EA;border:1px solid #22312A;border-radius:8px;font:inherit}\
 input:focus-visible,button:focus-visible{outline:2px solid #5CC8F0;outline-offset:2px}.row{display:flex;gap:.75rem}\
-button{flex:1;padding:.7rem 1rem;border-radius:8px;border:1px solid #22312A;background:#16201B;color:#E7F0EA;font:inherit;cursor:pointer}button.primary{background:#4FE3A1;color:#0A100D;border-color:#4FE3A1;font-weight:600}";
+button{flex:1;padding:.7rem 1rem;border-radius:8px;border:1px solid #22312A;background:#16201B;color:#E7F0EA;font:inherit;cursor:pointer}button.primary{background:#4FE3A1;color:#0A100D;border-color:#4FE3A1;font-weight:600}\
+dl{margin:1rem 0;padding:.75rem 1rem;border:1px solid #22312A;border-radius:10px;background:#101814}dt{color:#8FA398;font-size:.85rem;margin-top:.6rem}dt:first-child{margin-top:0}dd{margin:0;overflow-wrap:anywhere}\
+fieldset.warn{border-color:#FFB454}fieldset.warn legend{color:#FFB454}input[type=checkbox]{margin-right:.4rem}";
 
 #[cfg(test)]
 mod tests {

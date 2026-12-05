@@ -48,7 +48,7 @@
       {t('apps.empty_text')}
       <div class="btns justify-center mt-4">
         {#if can('apps')}
-          <button type="button" class="btn primary" onclick={() => ((source = 'compose'), (deploy = true))}>{t('apps.empty_compose')}</button>
+          {#if can('owner')}<button type="button" class="btn primary" onclick={() => ((source = 'compose'), (deploy = true))}>{t('apps.empty_compose')}</button>{/if}
           <button type="button" class="btn" onclick={() => ((source = 'catalogue'), (deploy = true))}>{t('apps.empty_template')}</button>
         {/if}
       </div>

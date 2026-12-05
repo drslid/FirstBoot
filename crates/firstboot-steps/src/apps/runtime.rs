@@ -115,6 +115,9 @@ pub fn render_daemon_json(engine: Engine, classic_storage: bool) -> String {
         m.insert("no-new-privileges".into(), true.into());
         m.insert("live-restore".into(), true.into());
         m.insert("userland-proxy".into(), false.into());
+        // A published port with no host address binds here, not on every address: the engine publishes ports (iptables
+        // DNAT) from its start, before the guard unit below can load. A port meant to be public names `0.0.0.0` itself.
+        m.insert("ip".into(), "127.0.0.1".into());
         if classic_storage {
             // Docker 29 stores images through containerd's overlayfs snapshotter, which fails on a host whose own root is
             // an overlay filesystem (a container, the test sandbox). The classic overlay2 driver works there.
@@ -205,6 +208,8 @@ done\n"
     )
 }
 
+/// The guard runs after the engine: `DOCKER-USER` does not exist until the engine creates it, so it cannot be ordered
+/// before. The window between the engine's start and this unit is closed by the `ip` default of `daemon.json`.
 pub fn render_guard_unit(engine: Engine) -> String {
     let e = engine.unit();
     format!(
@@ -1081,10 +1086,14 @@ mod tests {
         assert_eq!(classic["features"]["containerd-snapshotter"], false);
         assert_eq!(docker["no-new-privileges"], true);
         assert_eq!(docker["userland-proxy"], false);
+        assert_eq!(
+            docker["ip"], "127.0.0.1",
+            "a published port with no host address stays on the loopback"
+        );
         let kiri: serde_json::Value =
             serde_json::from_str(&render_daemon_json(Engine::Kiri, true)).unwrap();
         assert!(
-            kiri.get("live-restore").is_none(),
+            kiri.get("live-restore").is_none() && kiri.get("ip").is_none(),
             "Kiri gets only keys it is known to honour"
         );
     }

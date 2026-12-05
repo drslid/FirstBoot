@@ -9,6 +9,7 @@
 use firstboot_core::Step;
 
 mod alerts;
+pub(crate) mod allowlist;
 mod audit;
 mod backups;
 mod server;

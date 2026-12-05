@@ -20,14 +20,17 @@
 //!       "scopes": ["read"], "apps": [],           // apps: empty means every app, else only these
 //!       "created_at": 1796485404, "last_used_at": 1796485500, "revoked_at": null,
 //!       "refresh_current": "<sha256 hex of the live refresh token>",
-//!       "refresh_previous": ["<sha256 hex of rotated tokens>"], "refresh_expires_at": 1799077404 }
+//!       "refresh_previous": ["<sha256 hex of rotated tokens>"], "refresh_expires_at": 1799077404,
+//!       "cred_version": "<fingerprint of the user's password hash and authenticator secret, 16 hex>" }
 //!   ]
 //! }
 //! ```
 //!
 //! Only hashes of refresh tokens are stored. To revoke from the command line, set `revoked_at` of
 //! the grant to the current time: the server re-reads the file when it changes and refuses the
-//! grant's tokens on the next request. The file is replaced atomically.
+//! grant's tokens on the next request. The file is replaced atomically. Every program that rewrites
+//! it must hold an exclusive `flock` on `oauth.json.lock` (same directory) while it reads, changes
+//! and writes, otherwise a write of the server that started earlier can undo the revocation.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -37,6 +40,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{Role, Scope, ScopeSet};
 use crate::util;
+
+/// A client without a grant is not dropped to make room before it is this old.
+const EVICT_MIN_AGE: u64 = 600;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ClientRecord {
@@ -70,6 +76,10 @@ pub struct GrantRecord {
     pub refresh_previous: Vec<String>,
     #[serde(default)]
     pub refresh_expires_at: u64,
+    /// The user's credential fingerprint when the grant was made ([`crate::users::UserStatus`]).
+    /// A grant from before this field existed has none and takes the current one on its next refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cred_version: Option<String>,
 }
 
 impl GrantRecord {
@@ -165,10 +175,25 @@ impl ClientStore {
         f(&g.file)
     }
 
-    /// Change the state and write it back atomically.
+    /// Change the state and write it back atomically. Every process that rewrites the file (this
+    /// server, `firstboot-mcp revoke`) takes the same `flock` on `<file>.lock` and re-reads the file
+    /// under it, so one cannot overwrite the other's change (a revocation in particular).
     pub fn update<R>(&self, f: impl FnOnce(&mut ClientsFile) -> R) -> std::io::Result<R> {
         let mut g = self.inner.lock().unwrap();
-        let _ = Self::reload(&self.path, &mut g, false);
+        let _flock = match crate::lock::lock_for(&self.path) {
+            Ok(l) => Some(l),
+            Err(e) => {
+                eprintln!("firstboot-mcp: cannot lock {}: {e}", self.path.display());
+                None
+            }
+        };
+        match Self::reload(&self.path, &mut g, true) {
+            // A damaged file is replaced by the last good state; any other failure must not
+            // overwrite what another process wrote.
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {}
+            Err(e) => return Err(e),
+        }
         let r = f(&mut g.file);
         g.file.version = 1;
         let data = serde_json::to_vec_pretty(&g.file).map_err(std::io::Error::other)?;
@@ -189,16 +214,21 @@ impl ClientStore {
         self.read(|f| f.grants.clone())
     }
 
-    /// Register a client (dynamic registration). Drops the oldest clients without a grant when full.
+    /// Register a client (dynamic registration). When full, drops the oldest client that has no
+    /// grant and is at least ten minutes old (a registration still in progress is never dropped);
+    /// when there is none, refuses.
     pub fn add_client(&self, rec: ClientRecord, max_clients: usize) -> std::io::Result<()> {
         self.update(|f| {
+            let now = util::now();
             while f.clients.len() >= max_clients {
                 let idle = f
                     .clients
                     .iter()
                     .enumerate()
                     .filter(|(_, c)| {
-                        c.kind == "dcr" && !f.grants.iter().any(|g| g.client_id == c.client_id)
+                        c.kind == "dcr"
+                            && now.saturating_sub(c.created_at) >= EVICT_MIN_AGE
+                            && !f.grants.iter().any(|g| g.client_id == c.client_id)
                     })
                     .min_by_key(|(_, c)| c.created_at)
                     .map(|(i, _)| i);
@@ -206,11 +236,30 @@ impl ClientStore {
                     Some(i) => {
                         f.clients.remove(i);
                     }
-                    None => break,
+                    None => return Err(std::io::Error::other("too many registered clients")),
                 }
             }
             f.clients.push(rec);
-        })
+            Ok(())
+        })?
+    }
+
+    /// Has this client ever been approved by an owner (a grant exists, revoked or not)?
+    pub fn has_grant(&self, client_id: &str) -> bool {
+        self.read(|f| f.grants.iter().any(|g| g.client_id == client_id))
+    }
+
+    /// Remember the credential fingerprint of a grant made before grants carried one.
+    pub fn pin_cred_version(&self, grant_id: &str, version: &str) {
+        let _ = self.update(|f| {
+            if let Some(g) = f
+                .grants
+                .iter_mut()
+                .find(|g| g.grant_id == grant_id && g.cred_version.is_none())
+            {
+                g.cred_version = Some(version.to_string());
+            }
+        });
     }
 
     /// Create a grant and its first refresh token (returned in clear, stored hashed).
@@ -224,6 +273,22 @@ impl ClientStore {
             f.grants.push(g);
         })?;
         Ok(token)
+    }
+
+    /// The live grant that a refresh token (current or rotated) belongs to, for this client.
+    pub fn grant_for_refresh(&self, presented: &str, client_id: &str) -> Option<GrantRecord> {
+        let h = util::sha256_hex(presented.as_bytes());
+        self.read(|f| {
+            f.grants
+                .iter()
+                .find(|g| {
+                    g.client_id == client_id
+                        && g.is_active()
+                        && (g.refresh_current.as_deref() == Some(h.as_str())
+                            || g.refresh_previous.contains(&h))
+                })
+                .cloned()
+        })
     }
 
     /// Exchange a refresh token for a new one. Returns the grant and the new token.
@@ -347,7 +412,66 @@ mod tests {
             refresh_current: None,
             refresh_previous: vec![],
             refresh_expires_at: 0,
+            cred_version: None,
         }
+    }
+
+    #[test]
+    fn concurrent_writers_do_not_lose_a_revocation() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("oauth.json");
+        let server = ClientStore::open(&p).unwrap();
+        server.create_grant(grant("g1"), 1000).unwrap();
+        server.create_grant(grant("g2"), 1000).unwrap();
+        // The command line is another process with its own copy of the file in memory.
+        let cli = ClientStore::open(&p).unwrap();
+        let t = {
+            let p = p.clone();
+            std::thread::spawn(move || {
+                let cli2 = ClientStore::open(&p).unwrap();
+                for _ in 0..30 {
+                    cli2.touch("g2");
+                    cli2.update(|f| f.grants[1].last_used_at = Some(1)).unwrap();
+                }
+            })
+        };
+        assert!(cli.revoke_grant("g1"));
+        t.join().unwrap();
+        server
+            .update(|f| f.grants[1].last_used_at = Some(2))
+            .unwrap();
+        assert!(
+            !server.grant("g1").unwrap().is_active(),
+            "the revocation survived"
+        );
+        assert!(!ClientStore::open(&p)
+            .unwrap()
+            .grant("g1")
+            .unwrap()
+            .is_active());
+    }
+
+    #[test]
+    fn a_full_registry_keeps_young_clients_and_those_with_grants() {
+        let d = tempfile::tempdir().unwrap();
+        let s = ClientStore::open(d.path().join("oauth.json")).unwrap();
+        let client = |id: &str, age: u64| ClientRecord {
+            client_id: id.into(),
+            client_name: "x".into(),
+            redirect_uris: vec![],
+            kind: "dcr".into(),
+            created_at: util::now() - age,
+            disabled: false,
+        };
+        s.add_client(client("old", 3600), 2).unwrap();
+        s.add_client(client("young", 5), 2).unwrap();
+        // Full: the old idle one makes room, the young one stays.
+        s.add_client(client("new", 0), 2).unwrap();
+        let ids: Vec<String> = s.read(|f| f.clients.iter().map(|c| c.client_id.clone()).collect());
+        assert_eq!(ids, ["young", "new"]);
+        // Nothing old enough to drop: refuse instead of growing.
+        assert!(s.add_client(client("third", 0), 2).is_err());
+        assert!(!s.has_grant("young"));
     }
 
     #[test]

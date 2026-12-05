@@ -43,8 +43,11 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
     !(ip.is_unspecified()
         || ip.is_loopback()
         || ip.is_multicast()
+        || s[..6].iter().all(|x| *x == 0) // ::/96 IPv4-compatible (deprecated)
         || (s[0] & 0xfe00) == 0xfc00 // fc00::/7 unique local
         || (s[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        || (s[0] & 0xffc0) == 0xfec0 // fec0::/10 site-local (deprecated)
+        || (s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1) // 64:ff9b:1::/48 local-use NAT64
         || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation
         || (s[0] == 0x2001 && s[1] == 0) // Teredo
         || s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0) // discard-only
@@ -87,6 +90,10 @@ mod tests {
             "2002:7f00:1::1",
             "2001:db8::1",
             "ff02::1",
+            "::7f00:1",
+            "::a00:1",
+            "fec0::1",
+            "64:ff9b:1::1",
         ] {
             assert!(!is_public_ip(no.parse().unwrap()), "{no}");
         }

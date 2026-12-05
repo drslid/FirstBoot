@@ -64,7 +64,7 @@ A published container port is not filtered by the input chain. The container eng
 
 FirstBoot closes that gap in three ways:
 
-1. **Stacks never publish on every address.** `firstboot app deploy` rewrites published ports to `127.0.0.1`, or to the VPN address for a private app. The exceptions are the non-web ports you confirm.
+1. **Stacks never publish on every address.** `firstboot app deploy` rewrites published ports to `127.0.0.1`, or to the VPN address for a private app. The exceptions are the non-web ports you confirm. With Docker Engine, `daemon.json` also sets `"ip": "127.0.0.1"`, so a port published without a host address stays on the loopback even before the guard below has loaded; a port meant to be public names `0.0.0.0` itself.
 2. **A guard in `DOCKER-USER`.** Step 11 installs `firstboot-docker-user.service`, which runs `/usr/local/lib/firstboot/docker-user-guard`. It adds a `FIRSTBOOT-GUARD` chain to `DOCKER-USER` that lets through established traffic and traffic from `docker0`, `br-+`, `kiri+` and `wg0`, lets through the ports listed in `/etc/firstboot/docker-user-allow.conf`, and drops every other new connection that was redirected to a published port. The containers' own outbound traffic is not touched.
 3. **A check.** `firstboot ports` and `firstboot check` warn about a published port that nothing guards.
 

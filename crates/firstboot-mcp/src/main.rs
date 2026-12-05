@@ -14,7 +14,7 @@ use firstboot_mcp::backend::CliBackend;
 use firstboot_mcp::cimd::SafeFetcher;
 use firstboot_mcp::config::{Config, Role};
 use firstboot_mcp::store::ClientStore;
-use firstboot_mcp::users::{FileUserStore, UserStore};
+use firstboot_mcp::users::{AuthError, FileUserStore, UserStore};
 use firstboot_mcp::{allownft, http, util};
 
 #[derive(Parser)]
@@ -119,6 +119,17 @@ struct Serve {
     /// Extra exact redirect URI to accept (repeatable)
     #[arg(long = "redirect-uri")]
     redirect_uris: Vec<String>,
+    /// Accept ChatGPT's per-connector callback address (https://chatgpt.com/connector/oauth/<id>) for
+    /// any id. Weaker than the stable address or an exact --redirect-uri: every ChatGPT user has one.
+    #[arg(long)]
+    allow_chatgpt_callback_ids: bool,
+    /// Do not believe X-Real-IP at all (the server is not behind a reverse proxy)
+    #[arg(long)]
+    no_proxy_headers: bool,
+    /// Address of a reverse proxy whose X-Real-IP is believed, over TCP (repeatable; default 127.0.0.1 and ::1).
+    /// Behind a Unix socket the peer is always the proxy.
+    #[arg(long = "trusted-proxy")]
+    trusted_proxies: Vec<std::net::IpAddr>,
     /// Extra host allowed to publish a client metadata document (repeatable)
     #[arg(long = "cimd-host")]
     cimd_hosts: Vec<String>,
@@ -150,8 +161,10 @@ enum ApprovalsCmd {
         id: String,
         #[arg(long)]
         user: String,
+        /// The code. Leave it out to type it on the next line of the terminal (or pipe it in): a
+        /// code on the command line shows in `ps` and in the shell history.
         #[arg(long)]
-        code: String,
+        code: Option<String>,
     },
     /// Deny an action (the owner's code is needed too)
     Deny {
@@ -159,7 +172,7 @@ enum ApprovalsCmd {
         #[arg(long)]
         user: String,
         #[arg(long)]
-        code: String,
+        code: Option<String>,
     },
 }
 
@@ -208,6 +221,11 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             cfg.firstboot_bin = s.firstboot_bin.clone();
             cfg.allow_loopback_redirects = s.allow_loopback_redirects;
             cfg.extra_redirect_uris = s.redirect_uris;
+            cfg.allow_chatgpt_callback_ids = s.allow_chatgpt_callback_ids;
+            cfg.behind_proxy = !s.no_proxy_headers;
+            if !s.trusted_proxies.is_empty() {
+                cfg.trusted_proxies = s.trusted_proxies;
+            }
             cfg.cimd_hosts.extend(s.cimd_hosts);
             cfg.cimd_any_host = s.cimd_any_host;
             cfg.extra_hosts = s.extra_hosts;
@@ -222,7 +240,10 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 &cfg.firstboot_bin,
                 cfg.call_budget - Duration::from_secs(3),
             ));
-            let users = Arc::new(FileUserStore::new(&cfg.users_file));
+            let users = Arc::new(FileUserStore::with_state_dir(
+                &cfg.users_file,
+                &cfg.state_dir,
+            ));
             let st =
                 firstboot_mcp::build_state(cfg, backend, users, Arc::new(SafeFetcher::default()))?;
             eprintln!(
@@ -344,10 +365,10 @@ fn approvals_cmd(cfg: &Config, cmd: ApprovalsCmd) -> anyhow::Result<()> {
             println!("{}", serde_json::to_string_pretty(&store.get(&id)?)?)
         }
         ApprovalsCmd::Approve { id, user, code } => {
-            decide(cfg, &store, &audit, &id, &user, &code, true)?
+            decide(cfg, &store, &audit, &id, &user, code.as_deref(), true)?
         }
         ApprovalsCmd::Deny { id, user, code } => {
-            decide(cfg, &store, &audit, &id, &user, &code, false)?
+            decide(cfg, &store, &audit, &id, &user, code.as_deref(), false)?
         }
     }
     Ok(())
@@ -359,13 +380,43 @@ fn decide(
     audit: &firstboot_mcp::audit::Audit,
     id: &str,
     user: &str,
-    code: &str,
+    code: Option<&str>,
     approve: bool,
 ) -> anyhow::Result<()> {
-    let users = FileUserStore::new(&cfg.users_file);
+    let typed;
+    let code = match code {
+        Some(c) => c,
+        None => {
+            eprint!("Authenticator code for {user}: ");
+            let mut line = String::new();
+            std::io::stdin()
+                .read_line(&mut line)
+                .context("cannot read the code")?;
+            typed = line;
+            typed.trim()
+        }
+    };
+    // Failures and used codes are shared with the server through the state directory: a code used on
+    // the consent page is refused here, and guessing is slowed down by the same lockout.
+    let users = FileUserStore::with_state_dir(&cfg.users_file, &cfg.state_dir);
     let who = users
         .verify_totp(user, code, util::now())
-        .map_err(|_| anyhow::anyhow!("the user name or the code is not valid"))?;
+        .map_err(|e| {
+            audit.log(
+                "approval_auth_failed",
+                json!({"approval_id": id, "why": format!("{e:?}")}),
+            );
+            match e {
+                AuthError::Locked { retry_after } => anyhow::anyhow!(
+                    "too many wrong codes: try again in {} minutes",
+                    retry_after.div_ceil(60)
+                ),
+                AuthError::Unavailable => anyhow::anyhow!(
+                    "cannot check the code: the users file or the state directory is not readable and writable by this account"
+                ),
+                AuthError::Invalid => anyhow::anyhow!("the user name or the code is not valid"),
+            }
+        })?;
     if who.role != Role::Owner {
         bail!("only the owner can decide on an approval");
     }

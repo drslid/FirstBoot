@@ -4,7 +4,8 @@
 //! `tag` (`ok run warn fail skip info data`), a `message`, an optional `evidence` and `kind`, and
 //! exit codes 0 done, 1 failed or needs attention, 2 usage, 3 waiting for the user, 4 refused by a
 //! safety rule. The panel owns the confirmation (the UI asks, or offers Undo), so actions pass
-//! `--yes`; only `vpn add` passes `--reveal`, because the panel shows that secret once to a signed-in
+//! `--yes`; Undo is the opposite action (`Action::undo_offer`), never `firstboot undo`, which the
+//! helper refuses a panel to run; only `vpn add` passes `--reveal`, because the panel shows that secret once to a signed-in
 //! owner. A command that does not exist yet answers "not implemented": the panel reports the
 //! screen as unavailable instead of inventing data.
 
@@ -80,9 +81,10 @@ impl CliBackend {
         } else {
             Stdio::null()
         });
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| BackendError::Unavailable(format!("cannot start firstboot: {e}")))?;
+        let mut child = cmd.spawn().map_err(|e| {
+            eprintln!("firstboot-server: cannot start {}: {e}", self.bin.display());
+            BackendError::Unavailable("The panel cannot reach the firstboot command.".into())
+        })?;
         if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
             let _ = pipe.write_all(text.as_bytes());
         }
@@ -131,11 +133,18 @@ impl CliBackend {
             {
                 Ok(r)
             }
-            _ => Err(BackendError::Unavailable(format!(
-                "firstboot {}: {}",
-                args.join(" "),
-                r.first_problem()
-            ))),
+            _ => {
+                // The detail (arguments, the command's own words) stays in the journal.
+                eprintln!(
+                    "firstboot-server: firstboot {} exited {}: {}",
+                    args.join(" "),
+                    r.code,
+                    r.first_problem()
+                );
+                Err(BackendError::Unavailable(
+                    "The server could not answer that. Try again; the details are in the panel's log.".into(),
+                ))
+            }
         }
     }
 
@@ -199,6 +208,7 @@ impl Backend for CliBackend {
     }
 
     fn query(&self, q: &Query) -> BackendResult<Value> {
+        q.validate()?;
         match q {
             Query::Home => {
                 let st = self.read(&["status"])?;
@@ -405,7 +415,6 @@ impl Backend for CliBackend {
         let m = |x: u32| format!("{x}m");
         let d = |x: u32| format!("{x}d");
         let done = |r: Run| Outcome::done(json!({"steps": Self::steps(&r)}));
-        let undoable = |r: Run, label| Outcome::undoable(json!({"steps": Self::steps(&r)}), label);
         Ok(match a {
             Action::AppDeploy(s) => {
                 let mut args = vec!["app".to_string(), "deploy".into(), s.name.clone()];
@@ -444,10 +453,7 @@ impl Backend for CliBackend {
             }
             Action::AppExposure { name, public } => {
                 let verb = if *public { "expose" } else { "hide" };
-                undoable(
-                    self.change(&["app", verb, name, "--yes"], None)?,
-                    if *public { "app_exposed" } else { "app_hidden" },
-                )
+                done(self.change(&["app", verb, name, "--yes"], None)?)
             }
             Action::DeviceAdd(dev) => {
                 let mut args = vec![
@@ -494,10 +500,9 @@ impl Backend for CliBackend {
                     json!({"device": device_from(&rec), "config": config, "filename": filename}),
                 )
             }
-            Action::DeviceRevoke { id } => undoable(
-                self.change(&["vpn", "revoke", id, "--yes"], None)?,
-                "device_revoked",
-            ),
+            Action::DeviceRevoke { id } => {
+                done(self.change(&["vpn", "revoke", id, "--yes"], None)?)
+            }
             Action::DeviceLevel { id, level } => {
                 done(self.change(&["vpn", "level", id, level, "--yes"], None)?)
             }
@@ -508,22 +513,19 @@ impl Backend for CliBackend {
                     args.extend(["--device", dev]);
                 }
                 args.push("--yes");
-                undoable(self.change(&args, None)?, "blocking_paused")
+                done(self.change(&args, None)?)
             }
             Action::BlockingResume => done(self.change(&["block", "resume", "--yes"], None)?),
-            Action::ListToggle { id, enabled } => undoable(
-                self.change(
-                    &[
-                        "block",
-                        "lists",
-                        if *enabled { "enable" } else { "disable" },
-                        id,
-                        "--yes",
-                    ],
-                    None,
-                )?,
-                "list_toggled",
-            ),
+            Action::ListToggle { id, enabled } => done(self.change(
+                &[
+                    "block",
+                    "lists",
+                    if *enabled { "enable" } else { "disable" },
+                    id,
+                    "--yes",
+                ],
+                None,
+            )?),
             Action::ListAdd {
                 name,
                 url,
@@ -538,12 +540,11 @@ impl Backend for CliBackend {
                     args.extend(["--name", nm]);
                 }
                 args.push("--yes");
-                undoable(self.change(&args, None)?, "list_added")
+                done(self.change(&args, None)?)
             }
-            Action::ListRemove { id } => undoable(
-                self.change(&["block", "lists", "remove", id, "--yes"], None)?,
-                "list_removed",
-            ),
+            Action::ListRemove { id } => {
+                done(self.change(&["block", "lists", "remove", id, "--yes"], None)?)
+            }
             Action::ListsRefresh => {
                 done(self.change(&["block", "lists", "refresh", "--yes"], None)?)
             }
@@ -558,19 +559,19 @@ impl Backend for CliBackend {
                     args.extend(["--for", t]);
                 }
                 args.push("--yes");
-                undoable(self.change(&args, None)?, "rule_added")
+                done(self.change(&args, None)?)
             }
-            Action::RuleRemove { id } => undoable(
-                self.change(&["block", "rules", "remove", id, "--yes"], None)?,
-                "rule_removed",
-            ),
-            Action::ExposureSet { id, open } => undoable(
-                self.change(
-                    &["ports", if *open { "open" } else { "close" }, id, "--yes"],
-                    None,
-                )?,
-                if *open { "port_opened" } else { "port_closed" },
-            ),
+            Action::RuleRemove { id } => {
+                done(self.change(&["block", "rules", "remove", id, "--yes"], None)?)
+            }
+            Action::RuleRevert { kind, domain } => done(self.change(
+                &["block", kind.as_str(), domain.as_str(), "--remove", "--yes"],
+                None,
+            )?),
+            Action::ExposureSet { id, open } => done(self.change(
+                &["ports", if *open { "open" } else { "close" }, id, "--yes"],
+                None,
+            )?),
             Action::BanAdd {
                 address,
                 minutes,
@@ -582,12 +583,11 @@ impl Backend for CliBackend {
                     args.extend(["--reason", r]);
                 }
                 args.push("--yes");
-                undoable(self.change(&args, None)?, "ban_added")
+                done(self.change(&args, None)?)
             }
-            Action::BanRemove { address } => undoable(
-                self.change(&["ban", "remove", address, "--yes"], None)?,
-                "ban_removed",
-            ),
+            Action::BanRemove { address } => {
+                done(self.change(&["ban", "remove", address, "--yes"], None)?)
+            }
             Action::TrustAdd {
                 address,
                 reason,
@@ -602,16 +602,12 @@ impl Backend for CliBackend {
                     args.extend(["--reason", r]);
                 }
                 args.push("--yes");
-                undoable(self.change(&args, None)?, "trust_added")
+                done(self.change(&args, None)?)
             }
-            Action::TrustRemove { address } => undoable(
-                self.change(&["trust", "remove", address, "--yes"], None)?,
-                "trust_removed",
-            ),
-            Action::CheckFix { id } => undoable(
-                self.change(&["check", "--fix", id, "--yes"], None)?,
-                "fix_applied",
-            ),
+            Action::TrustRemove { address } => {
+                done(self.change(&["trust", "remove", address, "--yes"], None)?)
+            }
+            Action::CheckFix { id } => done(self.change(&["check", "--fix", id, "--yes"], None)?),
             Action::UpdateCheck => done(self.change(&["update", "check"], None)?),
             Action::UpdateApply { component } => {
                 done(self.change(&["update", "apply", component, "--yes"], None)?)
@@ -639,14 +635,7 @@ impl Backend for CliBackend {
             Action::ProfileSet { profile } => {
                 done(self.change(&["profile", "set", profile, "--yes"], None)?)
             }
-            Action::McpRevoke { id } => undoable(
-                self.change(&["mcp", "revoke", id, "--yes"], None)?,
-                "mcp_revoked",
-            ),
+            Action::McpRevoke { id } => done(self.change(&["mcp", "revoke", id, "--yes"], None)?),
         })
-    }
-
-    fn undo(&self) -> BackendResult<()> {
-        self.change(&["undo", "--yes"], None).map(|_| ())
     }
 }

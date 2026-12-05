@@ -7,7 +7,7 @@
   import { ago } from '../../lib/format';
   import { finding } from '../../lib/kinds';
   import { resource } from '../../lib/resource.svelte';
-  import { act, can } from '../../lib/store.svelte';
+  import { act, confirmFirst, can } from '../../lib/store.svelte';
 
   interface Finding {
     id: string;
@@ -58,7 +58,7 @@
         <Boot state={f.state} evidence={f.fix ? null : t('chk.no_fix')}>
           {l.msg}{#if l.why}{' '}<em>· {l.why}</em>{/if}
           {#snippet action()}
-            {#if f.fix && owner}<button type="button" class="btn" aria-label={t('chk.fix_label', { what: l.msg })} onclick={() => act(() => api.post(`/security/check/${f.id}/fix`))}>{t('chk.fix')}</button>{/if}
+            {#if f.fix && owner}<button type="button" class="btn" aria-label={t('chk.fix_label', { what: l.msg })} onclick={() => confirmFirst({ title: t('chk.fix_title'), text: t('chk.fix_text', { what: l.msg }), button: t('chk.fix') }, () => void act(() => api.post(`/security/check/${f.id}/fix`)))}>{t('chk.fix')}</button>{/if}
           {/snippet}
         </Boot>
       {:else}

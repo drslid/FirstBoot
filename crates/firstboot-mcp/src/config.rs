@@ -50,7 +50,7 @@ impl Scope {
             Scope::Operate => "Restart an app; run a backup now",
             Scope::Deploy => "Deploy, update and roll back apps (includes operate)",
             Scope::Network => "Add and remove VPN devices; allow or block websites",
-            Scope::Security => "Change trusted and banned addresses",
+            Scope::Security => "Ban one address for up to a day",
             Scope::Admin => "Everything above, plus component updates",
         }
     }
@@ -137,6 +137,15 @@ impl Role {
             Role::Viewer => "viewer",
         }
     }
+
+    /// Higher is more powerful.
+    pub fn rank(self) -> u8 {
+        match self {
+            Role::Owner => 2,
+            Role::Deployer => 1,
+            Role::Viewer => 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -159,6 +168,13 @@ pub struct Config {
     pub allow_loopback_redirects: bool,
     /// Extra exact redirect URIs the owner trusts.
     pub extra_redirect_uris: Vec<String>,
+    /// Accept `https://chatgpt.com/connector/oauth/{callback_id}` for any id. Off by default: anyone
+    /// with a ChatGPT account has such an address, so it proves nothing about who is connecting.
+    pub allow_chatgpt_callback_ids: bool,
+    /// The server is reached through a reverse proxy (nginx), which sets `X-Real-IP`.
+    pub behind_proxy: bool,
+    /// Peers (TCP) whose `X-Real-IP` is believed. A Unix socket peer is always the proxy.
+    pub trusted_proxies: Vec<std::net::IpAddr>,
     /// Hosts allowed to publish a Client ID Metadata Document.
     pub cimd_hosts: Vec<String>,
     pub cimd_any_host: bool,
@@ -207,6 +223,12 @@ impl Config {
             approval_ttl: 900,
             allow_loopback_redirects: false,
             extra_redirect_uris: vec![],
+            allow_chatgpt_callback_ids: false,
+            behind_proxy: true,
+            trusted_proxies: vec![
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            ],
             cimd_hosts: vec!["chatgpt.com".into(), "claude.ai".into()],
             cimd_any_host: false,
             extra_hosts: vec![],

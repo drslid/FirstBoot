@@ -172,18 +172,31 @@ static ALLOWED: &[Shape] = &[
         bool_flags: YES,
     },
     Shape {
-        words: &["trust", "add"],
-        positionals: 1,
-        value_flags: &["--for", "--reason"],
-        bool_flags: YES,
-    },
-    Shape {
         words: &["ban", "add"],
         positionals: 1,
         value_flags: &["--for"],
         bool_flags: YES,
     },
 ];
+
+/// `ban add` from an assistant: one address, and a duration of at most 24 hours that is never
+/// left out (the helper enforces the same). `trust add` is not on the list at all.
+fn check_ban(args: &[String]) -> Result<(), BackendError> {
+    let deny = |m: &str| Err(BackendError::NotAllowed(m.to_string()));
+    let rest = &args[2..];
+    let address = rest.iter().find(|a| !a.starts_with('-'));
+    if !address.is_some_and(|a| !a.contains('/') && crate::validate::public_address(a).is_ok()) {
+        return deny("ban add takes one public address, not a range");
+    }
+    let duration = rest
+        .iter()
+        .position(|a| a == "--for")
+        .and_then(|i| rest.get(i + 1));
+    if !duration.is_some_and(|d| crate::validate::day_duration(d).is_ok()) {
+        return deny("ban add needs --for with a duration of at most 24 hours");
+    }
+    Ok(())
+}
 
 /// Check `args` against the allowlist. Returns an error naming the first problem.
 pub fn check_allowed(args: &[String]) -> Result<(), BackendError> {
@@ -228,6 +241,9 @@ pub fn check_allowed(args: &[String]) -> Result<(), BackendError> {
             }
             i += 1;
         }
+    }
+    if shape.words == ["ban", "add"] {
+        check_ban(args)?;
     }
     Ok(())
 }
@@ -441,6 +457,30 @@ mod tests {
             a(&["vpn", "add", "Phone", "--guest", "7d", "--dry-run"]),
         ] {
             assert!(check_allowed(&ok).is_ok(), "{ok:?}");
+        }
+    }
+
+    #[test]
+    fn ban_is_one_address_for_at_most_a_day_and_trust_is_gone() {
+        for ok in [
+            a(&["ban", "add", "8.8.8.8", "--for", "1d", "--yes"]),
+            a(&["ban", "add", "8.8.8.8", "--for", "90m", "--dry-run"]),
+            a(&["ban", "add", "2a00:1450:4007::200e", "--for", "24h"]),
+        ] {
+            assert!(check_allowed(&ok).is_ok(), "{ok:?}");
+        }
+        for no in [
+            a(&["trust", "add", "8.8.8.8"]),
+            a(&["trust", "add", "8.8.8.8", "--for", "1d", "--reason", "x"]),
+            a(&["ban", "add", "8.8.8.8"]),
+            a(&["ban", "add", "8.8.8.8", "--for", "2d"]),
+            a(&["ban", "add", "8.8.8.8", "--for", "25h"]),
+            a(&["ban", "add", "8.8.8.0/24", "--for", "1d"]),
+            a(&["ban", "add", "8.8.8.8/32", "--for", "1d"]),
+            a(&["ban", "add", "10.0.0.1", "--for", "1d"]),
+            a(&["ban", "add", "8.8.8.8", "--for", "1d", "--reason", "x"]),
+        ] {
+            assert!(check_allowed(&no).is_err(), "{no:?}");
         }
     }
 

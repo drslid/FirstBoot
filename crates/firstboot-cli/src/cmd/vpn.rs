@@ -72,20 +72,29 @@ enum Cmd2 {
 
 pub fn run(opts: Opts, cx: &mut Cx) -> i32 {
     cx.guard("vpn", |cx| {
-        Ok(match opts.cmd {
-            Cmd2::List => list(cx)?,
-            Cmd2::Add {
-                name,
-                guest,
-                full_tunnel,
-                endpoint,
-                reveal,
-            } => add(cx, &name, guest.as_deref(), full_tunnel, endpoint, reveal)?,
-            Cmd2::Qr { name, reveal } => qr(cx, &name, reveal)?,
-            Cmd2::Rename { old, new } => rename(cx, &old, &new)?,
-            Cmd2::Revoke { name } => revoke(cx, &name)?,
-            Cmd2::Prune => prune(cx)?,
-        })
+        let writes = !matches!(opts.cmd, Cmd2::List | Cmd2::Qr { .. });
+        let body = |cx: &mut Cx| -> Result<i32> {
+            Ok(match opts.cmd {
+                Cmd2::List => list(cx)?,
+                Cmd2::Add {
+                    name,
+                    guest,
+                    full_tunnel,
+                    endpoint,
+                    reveal,
+                } => add(cx, &name, guest.as_deref(), full_tunnel, endpoint, reveal)?,
+                Cmd2::Qr { name, reveal } => qr(cx, &name, reveal)?,
+                Cmd2::Rename { old, new } => rename(cx, &old, &new)?,
+                Cmd2::Revoke { name } => revoke(cx, &name)?,
+                Cmd2::Prune => prune(cx)?,
+            })
+        };
+        // the device registry and wg0.conf are read, changed and written back together: one process at a time
+        if writes {
+            common::locked(cx, "vpn", body)?
+        } else {
+            body(cx)
+        }
     })
 }
 

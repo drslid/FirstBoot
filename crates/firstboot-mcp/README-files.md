@@ -11,9 +11,9 @@ firstboot-mcp --public-url https://mcp.<domain> serve --socket /run/firstboot/mc
 
 - Listens on a Unix socket (mode 0660) or a **loopback** address. Any other address is refused at start.
 - Idle RSS about 5 MB. A sign-in needs about 19 MiB for a moment (argon2id) and gives it back.
-- Options of `serve`: `--allow-loopback-redirects` (Claude Code), `--redirect-uri <exact>` (repeat), `--cimd-host <host>` (repeat; default `chatgpt.com`, `claude.ai`), `--cimd-any-host`, `--extra-host <Host header>`, `--anomaly-threshold <n>` (denied requests per minute that switch it off; 0 = never, the default), `--access-ttl <s>` (default 600), `--no-static-tokens` (OAuth only).
-- Global options (also environment variables `FIRSTBOOT_MCP_PUBLIC_URL`, `_CONFIG_DIR`, `_STATE_DIR`, `_USERS_FILE`): `--config-dir /etc/firstboot/mcp`, `--state-dir /var/lib/firstboot/mcp`, `--users-file /etc/firstboot/panel/users.json`.
-- Trusts `X-Real-IP` from nginx for the caller's address (it can only be reached through nginx).
+- Options of `serve`: `--allow-loopback-redirects` (Claude Code), `--redirect-uri <exact>` (repeat), `--allow-chatgpt-callback-ids` (accept `https://chatgpt.com/connector/oauth/<any id>`; off by default), `--cimd-host <host>` (repeat; default `chatgpt.com`, `claude.ai`), `--cimd-any-host`, `--extra-host <Host header>`, `--anomaly-threshold <n>` (denied requests per minute that switch it off; 0 = never, the default), `--access-ttl <s>` (default 600), `--no-static-tokens` (OAuth only), `--trusted-proxy <ip>` (repeat; TCP peers whose `X-Real-IP` is believed, default 127.0.0.1 and ::1), `--no-proxy-headers` (never believe `X-Real-IP`).
+- Global options (also environment variables `FIRSTBOOT_MCP_PUBLIC_URL`, `_CONFIG_DIR`, `_STATE_DIR`, `_USERS_FILE`): `--config-dir /etc/firstboot/mcp`, `--state-dir /var/lib/firstboot/mcp` (the CLI starts the server with `/var/lib/firstboot-mcp` and `/etc/firstboot/mcp/run`), `--users-file /etc/firstboot/panel/users.json`.
+- Believes `X-Real-IP` only from the proxy: any peer of the Unix socket (0660 is the gate; prefer the socket, `UMask=0007` in the unit makes the window before `chmod` empty), or a TCP peer in `--trusted-proxy` (loopback by default, so any local process can still set it on the loopback listener: do not use `--listen` where untrusted local processes exist).
 
 ## Management commands (what `firstboot mcp ...` should call)
 
@@ -30,7 +30,7 @@ a second file, `oauth.json`, which only `firstboot-mcp` writes. To show them in 
 | `revoke <grant>` / `--client <id>` / `--all` | `{"revoked": n}` |
 | `disable [--revoke-all]` / `enable` | writes / removes `/var/lib/firstboot/mcp/disabled`; the endpoint answers 503 at once |
 | `approvals list` / `show <id>` | the pending actions |
-| `approvals approve|deny <id> --user U --code C` | checks owner role and TOTP in `users.json`, then records the decision |
+| `approvals approve|deny <id> --user U [--code C]` | checks owner role and TOTP in `users.json` (code from stdin when `--code` is left out), through the same lockout and used-code state as the sign-in page (`auth-state.json`), then records the decision |
 | `allowlist --fetch [--nginx] [--extra CIDR]` | writes `allow.nft` (or `allow.conf`) atomically; refuses a broken feed (run daily from a timer) |
 
 There is no `firstboot mcp approvals` yet: it should call `firstboot-mcp approvals`. The panel can show and decide approvals by
@@ -45,10 +45,12 @@ everything). `operate` exists because `firstboot mcp grant` has it; the sign-in 
 |---|---|---|
 | `/etc/firstboot/panel/users.json` | panel | see the doc comment of `src/users.rs` (argon2id PHC hash, base32 TOTP secret, role) |
 | `/etc/firstboot/mcp/clients.json` | `firstboot mcp` (CLI) | the static-token registry, format in `firstboot-cli/src/cmd/mcp.rs` (`disabled`, `clients[]` with `token_sha256`); read only by `firstboot-mcp` (`src/statics.rs`) |
-| `/etc/firstboot/mcp/oauth.json` | firstboot-mcp | OAuth clients and grants, see `src/store.rs`; revoke by setting a grant's `revoked_at` (the server re-reads on change); a grant's `apps` list limits a deployer to some apps |
+| `/etc/firstboot/mcp/oauth.json` | firstboot-mcp | OAuth clients and grants, see `src/store.rs`; revoke by setting a grant's `revoked_at` (the server re-reads on change). **Every writer must hold `flock(LOCK_EX)` on `oauth.json.lock` (same folder) while it reads, changes and writes**, or the server's write can undo the revocation; a grant's `apps` list limits a deployer to some apps (`server_status` and `list_apps` are filtered); `cred_version` pins the user's credentials |
 | `/var/lib/firstboot/mcp/signing.key` | firstboot-mcp | 32-byte Ed25519 seed, base64url, mode 0600 |
 | `/var/lib/firstboot/mcp/approvals/<id>.json` | firstboot-mcp; panel decides | see `src/approvals.rs`; the panel sets `status`, `decided_at`, `decided_by` after verifying TOTP |
-| `/var/lib/firstboot/mcp/audit.jsonl` | firstboot-mcp | append-only JSON lines, rotated at 10 MB to `.1` |
+| `/var/lib/firstboot/mcp/audit.jsonl` | firstboot-mcp | append-only JSON lines, opened with `O_NOFOLLOW`, mode 0640, rotated at 10 MB keeping `.1` to `.4`; signed-in events, approvals, alerts |
+| `/var/lib/firstboot/mcp/audit-public.jsonl` | firstboot-mcp | what unauthenticated requests cause (`auth_failed`, `authorize_*`, `login_failed|throttled`, `client_registered`, `pkce_failed`), once a minute per source and event, 120 a minute in all, rotated at 2 MB keeping `.1`, `.2` |
+| `/var/lib/firstboot/mcp/auth-state.json` (+ `.lock`) | firstboot-mcp and `firstboot-mcp approvals` | per user: last TOTP step used, consecutive failures, lock; global hourly counter. Mode 0644 (counters only); readable and writable by every account that runs `approvals`, or sign-in and approvals fail closed |
 | `/var/lib/firstboot/mcp/disabled` | panic button | existence = off |
 | `/etc/firstboot/mcp/allow.nft`, `allow.conf` | `allowlist` | nftables / nginx include |
 
@@ -68,8 +70,10 @@ owner; 4 = refused by a safety rule. `--reveal` is never passed.
 status | ports | check | app list | app logs <app> --tail N | vpn list | block status | block why <domain> | backup list | update check
 app deploy <app> --image <ref> [--domain <d>] | app update <app> [--image <ref>] | app rollback <app> | app restart <app>
 vpn add <name> [--guest 7d] | vpn revoke <name> | block allow <domain> | block deny <domain>
-backup now | trust add <addr> [--for 30d] [--reason "..."] | ban add <addr> [--for 1d] | update apply [<component>]
+backup now | ban add <addr> --for <≤24h> | update apply [<component>]
 ```
+
+`ban add` takes one address (no range) and a mandatory `--for` of at most 24 hours; `trust add` is not on the list (the root helper's MCP table enforces the same).
 
 Expectations on the CLI (adjust either side if `firstboot-cli/README-api.md` differs, the allowlist is one table):
 

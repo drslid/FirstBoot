@@ -132,15 +132,27 @@ async fn dynamic_registration_is_restricted_to_the_allowlist() {
     // The same assistant registering again gets the same client back.
     let (_, again) = env.register(&[CHATGPT_REDIRECT], "ChatGPT").await;
     assert_eq!(again["client_id"], c["client_id"]);
-    let (s, cc) = env
-        .register(
-            &["https://chatgpt.com/connector/oauth/abc123_-X"],
-            "ChatGPT callback",
-        )
-        .await;
-    assert_eq!(s, 201, "{cc}");
     let (s, cl) = env.register(&[CLAUDE_REDIRECT], "Claude").await;
     assert_eq!(s, 201, "{cl}");
+    // ChatGPT's per-connector callback address is open to every ChatGPT user: off unless enabled.
+    let callback = "https://chatgpt.com/connector/oauth/abc123_-X";
+    let (s, e) = env.register(&[callback], "ChatGPT callback").await;
+    assert_eq!(s, 400, "{e}");
+    assert!(e["error_description"]
+        .as_str()
+        .unwrap()
+        .contains("connector_platform_oauth_redirect"));
+    let env2 = Env::start_with(|c| c.allow_chatgpt_callback_ids = true).await;
+    let (s, cc) = env2.register(&[callback], "ChatGPT callback").await;
+    assert_eq!(s, 201, "{cc}");
+    let env3 = Env::start_with(|c| c.extra_redirect_uris = vec![callback.to_string()]).await;
+    assert_eq!(env3.register(&[callback], "ChatGPT").await.0, 201);
+    assert_eq!(
+        env3.register(&["https://chatgpt.com/connector/oauth/other"], "ChatGPT")
+            .await
+            .0,
+        400
+    );
 
     for bad in [
         vec!["https://evil.example/cb"],

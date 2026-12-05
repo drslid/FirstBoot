@@ -85,7 +85,7 @@ sh install.sh
 3. installs `firstboot` and its companions to `/usr/local/bin`;
 4. starts `firstboot setup`.
 
-It understands three variables: `FIRSTBOOT_VERSION` (a release such as `0.1.0`; the default is the latest), `FIRSTBOOT_NO_SETUP=1` (install the programs and stop; run `firstboot setup` yourself) and `FIRSTBOOT_RELEASE_URL` (another place to download from, used by the test sandbox). Anything you put after `sh -s --` goes to `firstboot setup`:
+It understands three variables: `FIRSTBOOT_VERSION` (a release such as `0.1.0`; the default is the latest), `FIRSTBOOT_NO_SETUP=1` (install the programs and stop; run `firstboot setup` yourself) and `FIRSTBOOT_RELEASE_URL` (another place to download from, used by the test sandbox; it must start with `https://`, plain `http://` is only accepted for this machine itself). Anything you put after `sh -s --` goes to `firstboot setup`:
 
 ```bash
 curl -fsSL https://github.com/drslid/FirstBoot/releases/latest/download/install.sh | sh -s -- --answers /root/answers.json

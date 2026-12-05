@@ -254,7 +254,11 @@ async fn expired_approvals_are_refused() {
     let env = Env::start_with(|c| c.approval_ttl = 1).await;
     let t = env.dcr_login(&["read", "security"], Role::Owner).await;
     let (v, _) = env
-        .call(&t.access, "ban_add", json!({"address":"8.8.8.8"}))
+        .call(
+            &t.access,
+            "ban_add",
+            json!({"address":"8.8.8.8","for":"1d"}),
+        )
         .await;
     let id = v["approval_id"].as_str().unwrap().to_string();
     tokio::time::sleep(Duration::from_millis(2100)).await;
@@ -265,7 +269,7 @@ async fn expired_approvals_are_refused() {
         .call(
             &t.access,
             "ban_add",
-            json!({"address":"8.8.8.8","approval_id":id}),
+            json!({"address":"8.8.8.8","for":"1d","approval_id":id}),
         )
         .await;
     assert!(is_err);

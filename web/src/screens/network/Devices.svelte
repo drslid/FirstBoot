@@ -10,7 +10,7 @@
   import { ago, bytes, left } from '../../lib/format';
   import { resource } from '../../lib/resource.svelte';
   import { route, clearQuery } from '../../lib/router.svelte';
-  import { act, can, errorText, isAdvanced, showToast } from '../../lib/store.svelte';
+  import { act, confirmFirst, can, errorText, isAdvanced, showToast } from '../../lib/store.svelte';
   import type { Device } from '../../lib/types';
   import DeviceActivity from './DeviceActivity.svelte';
 
@@ -79,7 +79,7 @@
   const qrSrc = $derived(created ? 'data:image/svg+xml;utf8,' + encodeURIComponent(created.qr_svg) : '');
 
   function revoke(d: Device) {
-    void act(() => api.post(`/network/devices/${d.id}/revoke`));
+    confirmFirst({ title: t('dev.revoke_title', { name: d.name }), text: t('dev.revoke_text', { name: d.name }), button: t('dev.revoke') }, () => void act(() => api.post(`/network/devices/${d.id}/revoke`)));
   }
 
   function openDetail(d: Device) {

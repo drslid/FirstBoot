@@ -22,6 +22,30 @@ pub struct RunOptions {
 /// and persist the state after every step so that a kill in the middle resumes cleanly.
 pub fn run_steps(ctx: &mut Ctx, steps: &[Box<dyn Step>], opts: &RunOptions) -> i32 {
     let state_path = ctx.state_path();
+    // One run at a time: the state is read once and written after every step, a second run would overwrite it.
+    let _lock = if ctx.dry_run {
+        None
+    } else {
+        match crate::safefs::lock(&state_path.with_extension("lock"), false) {
+            Ok(Some(l)) => Some(l),
+            Ok(None) => {
+                ctx.ui.line(
+                    Tag::Fail,
+                    "another firstboot run is in progress",
+                    Some("wait for it to finish, then run this again"),
+                );
+                return exit::REFUSED;
+            }
+            Err(e) => {
+                ctx.ui.line(
+                    Tag::Fail,
+                    "cannot lock the state file",
+                    Some(&format!("{e:#}")),
+                );
+                return exit::FAILED;
+            }
+        }
+    };
     let mut state = match State::load(&state_path) {
         Ok(s) => s,
         Err(e) => {

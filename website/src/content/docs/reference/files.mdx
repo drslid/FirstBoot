@@ -41,7 +41,9 @@ The backup job saves `/etc/firstboot`, `/var/lib/firstboot`, `/etc/wireguard`, `
 | `mcp/oauth.json` | | `firstboot-mcp` | OAuth clients and grants |
 | `mcp/run/` | `2770`, `root:firstboot-mcp` | step 14 | The folder the MCP server reads |
 | `mcp/run/clients.json` | `0640`, `root:firstboot-mcp` | `mcp` | A readable copy of the registry |
-| `mcp/run/allow.conf`, `allow.nft` | | `firstboot-mcp allowlist` | The vendors' address list for the public endpoint |
+| `mcp/allow.root.conf` | `0644`, `root:root` | step 14, `firstboot mcp install-allowlist` | The vendors' address list that nginx includes: written by root from the checked candidate, `deny all;` until then |
+| `/var/lib/firstboot-mcp/allow.candidate.conf` | `0644`, `firstboot-mcp` | `firstboot-mcp allowlist` | The list as the MCP user produced it; root checks it line by line and never lets nginx read it |
+| `mcp/run/allow.nft` | | `firstboot-mcp allowlist` | The nftables form of the list (not loaded by FirstBoot) |
 
 ## State: `/var/lib/firstboot` (mode `0700`)
 
@@ -82,14 +84,16 @@ The backup job saves `/etc/firstboot`, `/var/lib/firstboot`, `/etc/wireguard`, `
 | `/var/log/firstboot/helper.log` | `0600` | the helper | One JSON line per helper request, rotated once at 8 MiB |
 | `/var/log/blocky/` | | step 10 | The per-client CSV query log, 14 days |
 | `/var/lib/firstboot-panel/audit.log` | `0600`, `firstboot-panel` | the panel | Sign-ins, changes and refusals |
-| `/var/lib/firstboot-mcp/audit.jsonl` | `0600`, `firstboot-mcp` | the MCP server | Every tool call, rotated at 10 MB to `.1` |
+| `/var/lib/firstboot-mcp/audit.jsonl` | `0640`, `firstboot-mcp` | the MCP server | Every tool call and every signed-in event; rotated at 10 MB, four older files (`.1` to `.4`) |
+| `/var/lib/firstboot-mcp/audit-public.jsonl` | `0640`, `firstboot-mcp` | the MCP server | What unauthenticated requests cause (bad tokens, failed sign-ins), once a minute per address; 2 MB, two files |
+| `/var/lib/firstboot-mcp/auth-state.json` | `0644`, `firstboot-mcp` | the MCP server and `firstboot-mcp approvals` (under `auth-state.json.lock`) | Failed attempts, locks and the last authenticator code used, per user |
 
 ## Panel and MCP data
 
 | Path | Owner and mode | What it holds |
 |---|---|---|
 | `/var/lib/firstboot-panel/` | `firstboot-panel`, `0700` | `state.json` (users, hashes, sessions, recovery-code hashes), `audit.log`, `setup-token` until the first owner exists |
-| `/var/lib/firstboot-mcp/` | `firstboot-mcp`, `0700` | `signing.key` (Ed25519 seed, `0600`), `approvals/<id>.json`, `audit.jsonl`, `disabled` (the panic switch) |
+| `/var/lib/firstboot-mcp/` | `firstboot-mcp`, `0700` | `signing.key` (Ed25519 seed, `0600`), `approvals/<id>.json`, `audit.jsonl`, `audit-public.jsonl`, `auth-state.json`, `disabled` (the panic switch) |
 | `/run/firstboot/helper.sock` | `root:firstboot-helper`, `0660` (folder `0750`) | The helper's socket |
 | `/run/firstboot-panel/panel.sock` | `firstboot-panel` | The panel's socket |
 | `/run/firstboot-mcp/mcp.sock` | `firstboot-mcp` | The MCP server's socket |

@@ -68,6 +68,7 @@ impl Sandbox {
                     refresh_current: None,
                     refresh_previous: vec![],
                     refresh_expires_at: 0,
+                    cred_version: None,
                 },
                 1000,
             )
@@ -222,6 +223,97 @@ fn the_owner_approves_with_the_second_factor() {
     ]);
     assert!(ok, "{out} {err}");
     assert_eq!(store.get(&b.id).unwrap().status, Status::Denied);
+}
+
+#[test]
+fn a_used_code_is_refused_by_the_next_command_and_the_code_can_come_from_stdin() {
+    let sb = Sandbox::new();
+    let store = ApprovalStore::new(sb.dir.path().join("var/approvals"), 900);
+    let make = || {
+        store
+            .create(
+                "vpn_add",
+                &json!({"name":"Phone"}),
+                "Add",
+                ("c", "n"),
+                "g1",
+                "owner",
+            )
+            .unwrap()
+    };
+    let (a, b) = (make(), make());
+    let code = totp_code(SECRET, util::now() / 30);
+    let approve = |id: &str, code: &str| {
+        sb.run(&[
+            "approvals",
+            "approve",
+            id,
+            "--user",
+            "owner",
+            "--code",
+            code,
+        ])
+    };
+    assert!(approve(&a.id, &code).0);
+    // Another process, the same code: the state directory remembers it.
+    assert!(!approve(&b.id, &code).0, "replay between commands");
+    assert_eq!(store.get(&b.id).unwrap().status, Status::Pending);
+
+    // A newer code typed on the standard input, not on the command line.
+    let next = totp_code(SECRET, util::now() / 30 + 1);
+    let mut child = sb
+        .cmd()
+        .args(["approvals", "approve", &b.id, "--user", "owner"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.take().unwrap(), "{next}").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(store.get(&b.id).unwrap().status, Status::Approved);
+}
+
+#[test]
+fn wrong_codes_lock_the_user_across_commands_and_raise_an_alert() {
+    let sb = Sandbox::new();
+    let store = ApprovalStore::new(sb.dir.path().join("var/approvals"), 900);
+    let a = store
+        .create(
+            "vpn_add",
+            &json!({"name":"Phone"}),
+            "Add",
+            ("c", "n"),
+            "g1",
+            "owner",
+        )
+        .unwrap();
+    let run = |code: &str| {
+        sb.run(&[
+            "approvals",
+            "approve",
+            &a.id,
+            "--user",
+            "owner",
+            "--code",
+            code,
+        ])
+    };
+    for _ in 0..5 {
+        let (ok, _, err) = run("000000");
+        assert!(!ok && err.contains("not valid"), "{err}");
+    }
+    // Now even the right code is refused, and the owner is told why.
+    let (ok, _, err) = run(&totp_code(SECRET, util::now() / 30));
+    assert!(!ok && err.contains("too many wrong codes"), "{err}");
+    assert_eq!(store.get(&a.id).unwrap().status, Status::Pending);
+    let audit = std::fs::read_to_string(sb.dir.path().join("var/audit.jsonl")).unwrap();
+    assert!(audit.contains("\"event\":\"alert\"") && audit.contains("signin_locked"));
 }
 
 #[test]

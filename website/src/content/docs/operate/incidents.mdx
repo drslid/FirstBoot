@@ -140,7 +140,7 @@ firstboot undo --list     # what can be undone, newest first
 sudo firstboot undo       # put back the last change (run it again to go further back)
 ```
 
-`undo` restores **files**: it puts the file back as it was before FirstBoot touched it, or removes it if FirstBoot created it, and reloads the service that reads it. It does not uninstall packages or undo a ban or a deploy. The panel's **Undo** bar calls the same command.
+`undo` restores **files**: it puts the file back as it was before FirstBoot touched it, or removes it if FirstBoot created it, and reloads the service that reads it. It does not uninstall packages or undo a ban or a deploy. The panel's **Undo** bar does not call it: the panel undoes a change by running the opposite action, and the helper only lets it run `undo --list`.
 
 ## When you cannot reach the server
 

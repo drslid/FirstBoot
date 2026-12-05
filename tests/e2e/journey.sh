@@ -40,7 +40,7 @@ trap cleanup EXIT
 "$SB" up "$TARGET" >/dev/null
 ok "$TARGET is up with systemd as PID 1"
 "$SB" push "$TARGET" >/dev/null
-for extra in firstboot-server firstboot-mcp; do
+for extra in firstboot-server firstboot-mcp firstboot-helper; do
   f="$(dirname "$BIN")/$extra"
   [ -x "$f" ] && docker cp "$f" "$C:/usr/local/bin/$extra" >/dev/null
 done

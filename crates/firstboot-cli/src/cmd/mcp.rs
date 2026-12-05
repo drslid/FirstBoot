@@ -16,6 +16,8 @@ pub const REGISTRY: &str = "/etc/firstboot/mcp/clients.json";
 /// it (a machine where the MCP server is not installed) nothing is published.
 const RUN_DIR: &str = "/etc/firstboot/mcp/run";
 const RUN_REGISTRY: &str = "/etc/firstboot/mcp/run/clients.json";
+/// Owner of the files the MCP server's user reads.
+const MCP_OWNER: &str = "root:firstboot-mcp";
 /// The scopes of the MCP server (`firstboot-mcp`, `Scope::ALL`), which the OAuth consent screen offers too.
 pub const SCOPES: &[&str] = &["read", "operate", "deploy", "network", "security", "admin"];
 
@@ -67,7 +69,9 @@ pub fn hash_token(token: &str) -> String {
 fn save_registry(cx: &mut Cx, reg: &Registry) -> anyhow::Result<()> {
     cx.write_json(REGISTRY, reg, 0o600)?;
     if cx.ctx.path(RUN_DIR).is_dir() {
-        cx.write_json(RUN_REGISTRY, reg, 0o640)?;
+        let mut text = serde_json::to_string_pretty(reg)?;
+        text.push('\n');
+        cx.write_owned(RUN_REGISTRY, &text, 0o640, MCP_OWNER)?;
     }
     Ok(())
 }
@@ -75,7 +79,7 @@ fn save_registry(cx: &mut Cx, reg: &Registry) -> anyhow::Result<()> {
 #[derive(Args, Debug)]
 #[command(
     about = "AI assistants allowed to act on this server",
-    long_about = "Controls which AI assistants (ChatGPT, Claude, ...) may use this server's MCP endpoint. Each assistant gets its own token with\nscopes and an expiry; the token is shown once and only its hash is stored. Dangerous actions still wait for your approval:\nlist and approve them with `firstboot mcp approvals`. Secrets are never sent to an assistant.\n\nScopes: read (see the state), operate (restart an app, run a backup), deploy (deploy, update and roll back apps), network (VPN\ndevices, allow or block websites), security (trusted and banned addresses), admin (everything above, plus component updates).",
+    long_about = "Controls which AI assistants (ChatGPT, Claude, ...) may use this server's MCP endpoint. Each assistant gets its own token with\nscopes and an expiry; the token is shown once and only its hash is stored. Dangerous actions still wait for your approval:\nlist and approve them with `firstboot mcp approvals`. Secrets are never sent to an assistant.\n\nScopes: read (see the state), operate (restart an app, run a backup), deploy (deploy, update and roll back apps), network (VPN\ndevices, allow or block websites), security (ban a single address for up to 24 hours), admin (everything above, plus component updates).",
     after_long_help = "Examples:\n  firstboot mcp status\n  firstboot mcp grant claude --scope read\n  firstboot mcp grant claude --scope read,operate --for 30d\n  firstboot mcp revoke claude\n  firstboot mcp disable"
 )]
 pub struct Opts {
@@ -120,6 +124,9 @@ enum Cmd {
     /// Copy the panel's users where the MCP server reads them (run by a systemd path unit)
     #[command(hide = true)]
     SyncUsers,
+    /// Check the address list `firstboot-mcp` wrote and install it for nginx (run by the daily refresh unit, as root)
+    #[command(hide = true)]
+    InstallAllowlist,
 }
 
 #[derive(Subcommand, Debug)]
@@ -154,6 +161,7 @@ pub fn run(opts: Opts, cx: &mut Cx) -> i32 {
             Cmd::Clients => clients(cx, &reg),
             Cmd::Approvals { action } => approvals(cx, action),
             Cmd::SyncUsers => sync_users(cx)?,
+            Cmd::InstallAllowlist => install_allowlist(cx),
             Cmd::Grant {
                 name,
                 scope,
@@ -498,16 +506,41 @@ pub fn convert_users(panel_state: &str) -> anyhow::Result<String> {
     Ok(text)
 }
 
+/// Installs the address list of the public MCP endpoint: step 14's check of what the unprivileged `firstboot-mcp` wrote.
+/// An error exits non-zero, so that the refresh unit shows as failed.
+fn install_allowlist(cx: &mut Cx) -> i32 {
+    use firstboot_steps::mcp_api::{install_allowlist, AllowlistOutcome};
+    if cx.ctx.live() && !firstboot_core::sys::is_root() {
+        return cx.fail(
+            "this needs root",
+            "run: sudo firstboot mcp install-allowlist",
+        );
+    }
+    match install_allowlist(&cx.ctx) {
+        Ok(AllowlistOutcome::Installed) => {
+            cx.ok("MCP address list", "checked and installed");
+            exit::DONE
+        }
+        Ok(AllowlistOutcome::Unchanged) => {
+            cx.ok("MCP address list", "already up to date");
+            exit::DONE
+        }
+        Ok(AllowlistOutcome::NoCandidate) => {
+            cx.ok("MCP address list", "no new list to install");
+            exit::DONE
+        }
+        Err(e) => cx.fail("the MCP address list was not installed", &format!("{e:#}")),
+    }
+}
+
 fn sync_users(cx: &mut Cx) -> anyhow::Result<i32> {
     let Some(state) = cx.ctx.read(PANEL_STATE)? else {
         cx.info("The panel has no users yet.");
         return Ok(exit::DONE);
     };
     let text = convert_users(&state)?;
-    let changed = cx.write(USERS_FILE, &text, 0o640)?;
-    // the file is replaced by a new one, which belongs to root: give it back to the group of the MCP server
-    let path = cx.path(USERS_FILE).to_string_lossy().into_owned();
-    cx.mutate(Command::new("chgrp").args(["firstboot-mcp", &path]));
+    // the owner is set on the open file, never by path: the folder is one the MCP server's user can write
+    let changed = cx.write_owned(USERS_FILE, &text, 0o640, MCP_OWNER)?;
     cx.ok(
         "MCP users",
         if changed {
@@ -586,9 +619,9 @@ fn grant(
             return Ok(code);
         }
     }
-    let token = format!("fbmcp_{}", util::random_hex(32));
+    let token = format!("fbmcp_{}", util::random_hex(32)?);
     let client = Client {
-        id: util::random_hex(4),
+        id: util::random_hex(4)?,
         name: name.clone(),
         scopes: scopes.to_vec(),
         created_at: cx.now,
@@ -1055,10 +1088,43 @@ mod tests {
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o640
         );
-        assert!(s
-            .calls()
-            .iter()
-            .any(|c| c.starts_with("chgrp firstboot-mcp ")));
+        assert!(
+            !s.calls().iter().any(|c| c.starts_with("chgrp")),
+            "the group is set on the open file, never by path"
+        );
+    }
+
+    #[test]
+    fn install_allowlist_installs_a_valid_candidate_and_fails_on_a_bad_one() {
+        let (mut cx, d, _s) = cx_with(FakeSys::new());
+        let cand = d.path().join("var/lib/firstboot-mcp/allow.candidate.conf");
+        let root_list = d.path().join("etc/firstboot/mcp/allow.root.conf");
+        let go = |cx: &mut Cx| {
+            run(
+                Opts {
+                    cmd: Cmd::InstallAllowlist,
+                },
+                cx,
+            )
+        };
+        assert_eq!(go(&mut cx), 0, "no candidate yet is not an error");
+        assert!(std::fs::read_to_string(&root_list)
+            .unwrap()
+            .contains("deny all;"));
+        std::fs::create_dir_all(cand.parent().unwrap()).unwrap();
+        std::fs::write(&cand, "allow 160.79.104.0/21;\ndeny all;\n").unwrap();
+        assert_eq!(go(&mut cx), 0);
+        assert!(std::fs::read_to_string(&root_list)
+            .unwrap()
+            .contains("allow 160.79.104.0/21;"));
+        std::fs::write(&cand, "allow 0.0.0.0/0;\ndeny all;\n").unwrap();
+        assert_ne!(go(&mut cx), 0, "a bad list fails, so the unit shows failed");
+        assert!(
+            !std::fs::read_to_string(&root_list)
+                .unwrap()
+                .contains("0.0.0.0/0"),
+            "and the installed list is untouched"
+        );
     }
 
     #[test]

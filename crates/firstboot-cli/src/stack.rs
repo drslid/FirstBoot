@@ -108,6 +108,27 @@ pub fn set_x(doc: &mut Value, x: &XFirstboot) {
     doc["x-firstboot"] = serde_json::to_value(x).unwrap_or(Value::Null);
 }
 
+/// What a Compose file that was pasted (not read from a file of the owner) may not decide: the public names, the
+/// ports opened to the internet, the image it follows and the loopback port the proxy uses. Returns what was dropped.
+pub fn drop_exposure(x: &mut XFirstboot) -> Vec<&'static str> {
+    let mut dropped = Vec::new();
+    if let Some(p) = x.public.as_mut() {
+        if !p.domains.is_empty() {
+            p.domains.clear();
+            dropped.push("x-firstboot.public.domains");
+        }
+        p.host_port = None;
+    }
+    if !x.ports.is_empty() {
+        x.ports.clear();
+        dropped.push("x-firstboot.ports");
+    }
+    if x.follow.take().is_some() {
+        dropped.push("x-firstboot.follow");
+    }
+    dropped
+}
+
 /// `256m`, `1g`, `512` (bytes) to MiB.
 pub fn memory_mib(s: &str) -> Option<u64> {
     let s = s.trim().to_lowercase();
@@ -191,30 +212,10 @@ pub fn parse_port_entry(p: &Value) -> Option<(String, u16, u16, String)> {
     }
 }
 
-fn volume_entries(svc: &Value) -> Vec<(String, String)> {
-    svc["volumes"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| match v {
-                    Value::String(s) => {
-                        let mut it = s.splitn(3, ':');
-                        let src = it.next()?.to_string();
-                        let dst = it.next().unwrap_or("").to_string();
-                        Some((src, dst))
-                    }
-                    Value::Object(o) => Some((
-                        o.get("source")?.as_str()?.to_string(),
-                        o.get("target")
-                            .and_then(|t| t.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                    )),
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+/// Is this host address of a `ports:` entry one that stays on the machine?
+pub fn is_loopback_ip(ip: &str) -> bool {
+    ip.parse::<std::net::IpAddr>()
+        .is_ok_and(|a| a.is_loopback())
 }
 
 fn secret_like(key: &str) -> bool {
@@ -232,9 +233,10 @@ fn secret_like(key: &str) -> bool {
     .any(|w| k.contains(w))
 }
 
-/// The import analysis of plan 8.2: what a stack asks for that FirstBoot refuses, warns about or fixes.
+/// The import analysis of plan 8.2: what a stack asks for that FirstBoot refuses, warns about or fixes. The refusals
+/// come from an allowlist (`compose_policy`).
 pub fn analyse(doc: &Value, stack_dir: &str) -> Vec<Finding> {
-    let mut out = Vec::new();
+    let mut out = crate::compose_policy::check(doc, stack_dir);
     let Some(services) = doc["services"].as_object() else {
         return out;
     };
@@ -264,90 +266,21 @@ pub fn analyse(doc: &Value, stack_dir: &str) -> Vec<Finding> {
         .map(|p| (p.service.clone(), p.port))
         .collect();
     for (name, svc) in services {
-        if svc["privileged"].as_bool() == Some(true) {
-            out.push(finding(
-                Level::Refuse,
-                "privileged",
-                format!("{name}: `privileged: true` gives the container the whole machine"),
-            ));
-        }
-        for key in ["network_mode", "pid", "ipc", "userns_mode"] {
-            if svc[key].as_str() == Some("host") {
-                out.push(finding(
-                    Level::Refuse,
-                    "host-namespace",
-                    format!("{name}: `{key}: host` shares the host's {key}"),
-                ));
-            }
-        }
-        if let Some(caps) = svc["cap_add"].as_array() {
-            if caps.iter().any(|c| {
-                matches!(
-                    c.as_str(),
-                    Some("ALL" | "SYS_ADMIN" | "SYS_PTRACE" | "NET_ADMIN" | "SYS_MODULE")
-                )
-            }) {
-                out.push(finding(
-                    Level::Refuse,
-                    "capabilities",
-                    format!("{name}: a powerful capability is added (cap_add)"),
-                ));
-            }
-        }
-        if svc["security_opt"].as_array().is_some_and(|a| {
-            a.iter()
-                .any(|o| o.as_str().is_some_and(|s| s.contains("unconfined")))
-        }) {
-            out.push(finding(
-                Level::Refuse,
-                "unconfined",
-                format!("{name}: a security profile is switched off (unconfined)"),
-            ));
-        }
-        for (src, _) in volume_entries(svc) {
-            if src.ends_with("docker.sock")
-                || src.ends_with("kiri/docker.sock")
-                || src.contains("/run/kiri")
-            {
-                out.push(finding(
-                    Level::Refuse,
-                    "engine-socket",
-                    format!("{name}: mounts the container engine socket (root on this server)"),
-                ));
-            } else if src == "/"
-                || src.starts_with("/etc")
-                || src.starts_with("/proc")
-                || src.starts_with("/sys")
-                || src.starts_with("/root")
-                || src.starts_with("/var/lib/firstboot")
-            {
-                out.push(finding(
-                    Level::Refuse,
-                    "host-mount",
-                    format!("{name}: mounts {src} from the host"),
-                ));
-            } else if src.starts_with('/') && !src.starts_with(stack_dir) {
-                out.push(finding(
-                    Level::Refuse,
-                    "host-mount",
-                    format!("{name}: mounts {src}: bind mounts must stay under {stack_dir}"),
-                ));
-            } else if src.starts_with("..") {
-                out.push(finding(
-                    Level::Refuse,
-                    "host-mount",
-                    format!("{name}: the mount {src} leaves the stack folder"),
-                ));
-            }
-        }
         for p in svc["ports"].as_array().into_iter().flatten() {
-            if let Some((ip, host, cont, proto)) = parse_port_entry(p) {
-                if (ip.is_empty() || ip == "0.0.0.0" || ip == "::")
-                    && !declared.iter().any(|(s, port)| s == name && *port == cont)
+            match parse_port_entry(p) {
+                Some((ip, _, cont, _))
+                    if !is_loopback_ip(&ip)
+                        && !declared.iter().any(|(s, port)| s == name && *port == cont) =>
                 {
-                    let _ = (host, proto);
-                    out.push(finding(Level::Fixed, "public-port", format!("{name}: port {cont} was published on every address; it now stays on this machine behind the proxy")));
+                    let on = if ip.is_empty() { "every address" } else { &ip };
+                    out.push(finding(Level::Fixed, "public-port", format!("{name}: port {cont} was published on {on}; it now stays on this machine behind the proxy (or on the VPN for a private app)")));
                 }
+                Some(_) => {}
+                None => out.push(finding(
+                    Level::Warn,
+                    "port-syntax",
+                    format!("{name}: the port entry {p} is not understood and is dropped (ranges are not supported)"),
+                )),
             }
         }
         if let Some(img) = svc["image"].as_str() {
@@ -466,8 +399,13 @@ pub fn normalise(doc: &mut Value, x: &XFirstboot, bind_ip: &str) {
                 p.port
             )));
         }
+        // the owner's declared ports are the only ones that listen on every address (Docker's default host address is
+        // the loopback since version 28, so the address is written out)
         for decl in declared.iter().filter(|d| &d.service == name) {
-            ports.push(json!(format!("{0}:{0}/{1}", decl.port, decl.protocol)));
+            ports.push(json!(format!(
+                "0.0.0.0:{0}:{0}/{1}",
+                decl.port, decl.protocol
+            )));
         }
         if let Some(existing) = s.get("ports").and_then(|v| v.as_array()).cloned() {
             for e in existing {
@@ -481,12 +419,19 @@ pub fn normalise(doc: &mut Value, x: &XFirstboot, bind_ip: &str) {
                 {
                     continue;
                 }
-                let ip = if ip.is_empty() || ip == "0.0.0.0" || ip == "::" {
+                // only the loopback and the address of the VPN keep a name the stack gave; any other address,
+                // the public ones included, falls back to the loopback
+                let ip = if is_loopback_ip(&ip) || ip == bind_ip {
+                    ip
+                } else {
                     "127.0.0.1".to_string()
+                };
+                let host = if host == 0 { cont } else { host };
+                let ip = if ip.contains(':') {
+                    format!("[{ip}]")
                 } else {
                     ip
                 };
-                let host = if host == 0 { cont } else { host };
                 ports.push(json!(format!("{ip}:{host}:{cont}/{proto}")));
             }
         }
@@ -672,7 +617,61 @@ volumes:
             .iter()
             .any(|f| f.id == "public-port"));
         normalise(&mut doc, &x, "127.0.0.1");
-        assert_eq!(doc["services"]["game"]["ports"][0], "25565:25565/tcp");
+        assert_eq!(
+            doc["services"]["game"]["ports"][0],
+            "0.0.0.0:25565:25565/tcp"
+        );
+        let again = serde_json::to_string(&doc).unwrap();
+        normalise(&mut doc, &x, "127.0.0.1");
+        assert_eq!(again, serde_json::to_string(&doc).unwrap(), "idempotent");
+    }
+
+    #[test]
+    fn a_ports_entry_never_keeps_a_public_host_address() {
+        let mut doc = parse("services:\n  web:\n    image: x/y:1\n    ports: ['203.0.113.5:8080:80', '[2001:db8::5]:8081:81', '8082:82/udp', '127.0.0.1:8083:83', '[::1]:8084:84']\n").unwrap();
+        let f = analyse(&doc, "/srv/apps/w");
+        assert_eq!(f.iter().filter(|f| f.id == "public-port").count(), 3);
+        normalise(&mut doc, &XFirstboot::default(), "127.0.0.1");
+        let ports: Vec<_> = doc["services"]["web"]["ports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ports,
+            [
+                "127.0.0.1:8080:80/tcp",
+                "127.0.0.1:8081:81/tcp",
+                "127.0.0.1:8082:82/udp",
+                "127.0.0.1:8083:83/tcp",
+                "[::1]:8084:84/tcp"
+            ]
+        );
+        // the VPN address of a private app is kept
+        let mut vpn =
+            parse("services:\n  db:\n    image: x/y:1\n    ports: ['10.44.0.1:5432:5432']\n")
+                .unwrap();
+        normalise(&mut vpn, &XFirstboot::default(), "10.44.0.1");
+        assert_eq!(vpn["services"]["db"]["ports"][0], "10.44.0.1:5432:5432/tcp");
+    }
+
+    #[test]
+    fn a_pasted_file_cannot_declare_public_names_or_ports() {
+        let doc = parse("services:\n  web:\n    image: x/y:1\nx-firstboot:\n  public: { service: web, port: 80, domains: [panel.example.com], host_port: 22 }\n  ports: [{ service: web, port: 25565 }]\n  follow: { image: x/y }\n").unwrap();
+        let mut x = x_of(&doc);
+        let dropped = drop_exposure(&mut x);
+        assert_eq!(
+            dropped,
+            [
+                "x-firstboot.public.domains",
+                "x-firstboot.ports",
+                "x-firstboot.follow"
+            ]
+        );
+        let p = x.public.unwrap();
+        assert!(p.domains.is_empty() && p.host_port.is_none());
+        assert_eq!((p.service.as_str(), p.port), ("web", 80));
     }
 
     #[test]

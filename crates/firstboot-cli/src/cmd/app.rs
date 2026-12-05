@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use super::common::{self, app_dir};
 use super::{domain, proxy};
 use crate::catalogue;
+use crate::compose_policy;
 use crate::cx::Cx;
 use crate::stack::{self, Level, Public, XFirstboot};
 use crate::sys::docker::{self, Runtime};
@@ -72,6 +73,10 @@ enum Cmd2 {
         /// Deploy even if the memory left looks too small
         #[arg(long)]
         ignore_memory: bool,
+        /// Read the Compose file from standard input (`-`). Such a file is treated as untrusted: its public names and
+        /// open ports are ignored, and --allow-unsafe does not apply
+        #[arg(long, value_name = "-", value_parser = ["-"])]
+        compose: Option<String>,
         /// List the catalogue and stop
         #[arg(long)]
         list: bool,
@@ -191,8 +196,19 @@ pub fn run(opts: Opts, cx: &mut Cx) -> i32 {
                 wait,
                 allow_unsafe,
                 ignore_memory,
+                compose,
                 list,
             } => {
+                let compose_text = if compose.is_some() {
+                    match read_compose_stdin() {
+                        Ok(t) => Some(t),
+                        Err(e) => {
+                            return Ok(cx.fail("cannot read the Compose file", &format!("{e:#}")))
+                        }
+                    }
+                } else {
+                    None
+                };
                 let a = DeployArgs {
                     source,
                     name,
@@ -204,6 +220,7 @@ pub fn run(opts: Opts, cx: &mut Cx) -> i32 {
                     wait,
                     allow_unsafe,
                     ignore_memory,
+                    compose_text,
                 };
                 if list {
                     catalogue_list(cx)
@@ -333,6 +350,24 @@ struct DeployArgs {
     wait: u64,
     allow_unsafe: bool,
     ignore_memory: bool,
+    /// A Compose file given on standard input: it came from outside, so it is untrusted.
+    compose_text: Option<String>,
+}
+
+/// A pasted Compose file is a few KiB; more than this is not one.
+const MAX_COMPOSE_BYTES: u64 = 256 * 1024;
+
+fn read_compose_stdin() -> Result<String> {
+    use std::io::Read;
+    let mut text = String::new();
+    std::io::stdin()
+        .lock()
+        .take(MAX_COMPOSE_BYTES + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_COMPOSE_BYTES {
+        anyhow::bail!("the file is larger than {} KiB", MAX_COMPOSE_BYTES / 1024);
+    }
+    Ok(text)
 }
 
 fn catalogue_list(cx: &mut Cx) -> i32 {
@@ -363,8 +398,9 @@ struct Plan {
 }
 
 fn plan(cx: &mut Cx, a: &DeployArgs, source: &str) -> std::result::Result<Plan, i32> {
-    let is_file = std::path::Path::new(source).is_file();
-    let cat = if is_file {
+    let untrusted = a.compose_text.is_some();
+    let is_file = !untrusted && std::path::Path::new(source).is_file();
+    let cat = if is_file || untrusted {
         None
     } else {
         catalogue::find(source)
@@ -375,6 +411,28 @@ fn plan(cx: &mut Cx, a: &DeployArgs, source: &str) -> std::result::Result<Plan, 
         let vpn = a.vpn_only || (app.private && a.domains.is_empty());
         let (d, x) = catalogue::stack_for(app, &a.domains, vpn, 0);
         (d, x, name, "the catalogue")
+    } else if let Some(text) = &a.compose_text {
+        let doc = match stack::parse(text) {
+            Ok(d) => d,
+            Err(e) => return Err(cx.fail("the Compose file is not usable", &format!("{e:#}"))),
+        };
+        let Some(name) = existing_name else {
+            cx.emit(
+                Tag::Fail,
+                "a Compose file on standard input needs a name",
+                Some("pass --name <app>"),
+                json!({"usage":true}),
+            );
+            return Err(exit::USAGE);
+        };
+        let mut x = stack::x_of(&doc);
+        for key in stack::drop_exposure(&mut x) {
+            cx.warn(
+                &format!("{key} is ignored"),
+                "a pasted Compose file cannot choose public names or open ports; use --domain or `firstboot app expose` (owner)",
+            );
+        }
+        (doc, x, name, "a Compose file")
     } else if is_file {
         let text = match std::fs::read_to_string(source) {
             Ok(t) => t,
@@ -489,6 +547,30 @@ fn plan(cx: &mut Cx, a: &DeployArgs, source: &str) -> std::result::Result<Plan, 
                     ))
                 }
             }
+        }
+    }
+    // every name is checked and written the same way, whatever it came from (a flag, the catalogue, the x-firstboot block)
+    if let Some(p) = x.public.as_mut() {
+        for d in p.domains.iter_mut() {
+            match domain::clean(d) {
+                Some(c) => *d = c,
+                None => {
+                    cx.emit(
+                        Tag::Fail,
+                        &format!("`{d}` is not a domain name"),
+                        Some("write a name such as status.example.com"),
+                        json!({"usage":true}),
+                    );
+                    return Err(exit::USAGE);
+                }
+            }
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        p.domains.retain(|d| seen.insert(d.clone()));
+        match domain::refuse_claimed(cx, &p.domains, &name) {
+            Ok(Some(code)) => return Err(code),
+            Ok(None) => {}
+            Err(e) => return Err(cx.fail("cannot read the list of names", &format!("{e:#}"))),
         }
     }
     if !a.domains.is_empty() && x.public.is_none() {
@@ -701,6 +783,32 @@ fn prune_backups(cx: &Cx, name: &str) {
     }
 }
 
+/// A path that stays in the stack folder by its name but leads out of it through a symbolic link (a container that can
+/// write its data folder can make one).
+fn symlink_findings(cx: &Cx, doc: &Value, dir: &str) -> Vec<stack::Finding> {
+    let Ok(root) = std::fs::canonicalize(cx.path(dir)) else {
+        return vec![];
+    };
+    compose_policy::host_paths(doc, dir)
+        .into_iter()
+        .filter(|p| {
+            let mut probe = cx.path(p);
+            loop {
+                match std::fs::canonicalize(&probe) {
+                    Ok(real) => break !real.starts_with(&root),
+                    Err(_) if probe.pop() => {}
+                    Err(_) => break false,
+                }
+            }
+        })
+        .map(|p| stack::Finding {
+            level: Level::Refuse,
+            id: "host-mount",
+            text: format!("{p} leads out of the stack folder through a symbolic link"),
+        })
+        .collect()
+}
+
 fn deploy(cx: &mut Cx, a: DeployArgs) -> Result<i32> {
     if cx.lockdown_active() {
         return Ok(cx.refuse(
@@ -708,14 +816,29 @@ fn deploy(cx: &mut Cx, a: DeployArgs) -> Result<i32> {
             "no deploy while the server is locked down; firstboot unlock first",
         ));
     }
-    let Some(source) = a.source.clone() else {
-        cx.emit(
-            Tag::Fail,
-            "what should I deploy?",
-            Some("a catalogue id, a Compose file or an image; see: firstboot app deploy --list"),
-            json!({"usage":true}),
-        );
-        return Ok(exit::USAGE);
+    let source = match (&a.source, &a.compose_text) {
+        (Some(_), Some(_)) => {
+            cx.emit(
+                Tag::Fail,
+                "--compose - and a source exclude each other",
+                Some("give the Compose file on standard input, or name a source"),
+                json!({"usage":true}),
+            );
+            return Ok(exit::USAGE);
+        }
+        (Some(s), None) => s.clone(),
+        (None, Some(_)) => "-".to_string(),
+        (None, None) => {
+            cx.emit(
+                Tag::Fail,
+                "what should I deploy?",
+                Some(
+                    "a catalogue id, a Compose file or an image; see: firstboot app deploy --list",
+                ),
+                json!({"usage":true}),
+            );
+            return Ok(exit::USAGE);
+        }
     };
     let mut p = match plan(cx, &a, &source) {
         Ok(p) => p,
@@ -728,16 +851,18 @@ fn deploy(cx: &mut Cx, a: DeployArgs) -> Result<i32> {
     let bind = bind_ip(cx, is_vpn);
 
     // 1. the import analysis
-    let findings = stack::analyse(&p.doc, &dir);
+    let allow_unsafe = a.allow_unsafe && a.compose_text.is_none();
+    let mut findings = stack::analyse(&p.doc, &dir);
+    findings.extend(symlink_findings(cx, &p.doc, &dir));
     let mut refused = false;
     for f in &findings {
         let tag = match f.level {
-            Level::Refuse if a.allow_unsafe => Tag::Warn,
+            Level::Refuse if allow_unsafe => Tag::Warn,
             Level::Refuse => Tag::Fail,
             Level::Warn => Tag::Warn,
             Level::Fixed => Tag::Ok,
         };
-        refused |= f.level == Level::Refuse && !a.allow_unsafe;
+        refused |= f.level == Level::Refuse && !allow_unsafe;
         cx.emit(
             tag,
             &f.text,
@@ -746,10 +871,12 @@ fn deploy(cx: &mut Cx, a: DeployArgs) -> Result<i32> {
         );
     }
     if refused {
-        return Ok(cx.refuse(
-            "the stack asks for something FirstBoot refuses",
-            "fix the lines above, or pass --allow-unsafe if you accept the risk",
-        ));
+        let hint = if a.compose_text.is_some() {
+            "fix the lines above; --allow-unsafe does not apply to a Compose file given on standard input"
+        } else {
+            "fix the lines above, or pass --allow-unsafe if you accept the risk"
+        };
+        return Ok(cx.refuse("the stack asks for something FirstBoot refuses", hint));
     }
     stack::normalise(&mut p.doc, &p.x, &bind);
 
@@ -881,7 +1008,7 @@ fn ensure_secrets(cx: &mut Cx, name: &str, keys: &[&str]) -> Result<()> {
             if !text.is_empty() && !text.ends_with('\n') {
                 text.push('\n');
             }
-            text.push_str(&format!("{k}={}\n", util::random_secret(32)));
+            text.push_str(&format!("{k}={}\n", util::random_secret(32)?));
             changed = true;
         }
     }
@@ -966,6 +1093,19 @@ pub(super) fn finish_domains(cx: &mut Cx, name: &str, x: &XFirstboot, bind: &str
         p.domains.clone()
     };
     let hp = p.host_port.unwrap_or(p.port);
+    // every name is valid and free, whichever way the app got here
+    if let Some(bad) = domains
+        .iter()
+        .find(|d| domain::clean(d).as_deref() != Some(d.as_str()))
+    {
+        return Ok(cx.fail(
+            &format!("`{bad}` is not a domain name"),
+            "write a name such as status.example.com",
+        ));
+    }
+    if let Some(code) = domain::refuse_claimed(cx, &domains, name)? {
+        return Ok(code);
+    }
     if domains.is_empty() {
         if x.vpn_only == Some(true) {
             cx.ok(
@@ -1698,18 +1838,29 @@ fn expose(cx: &mut Cx, name: &str, domains: Vec<String>) -> Result<i32> {
         return Ok(cx.fail(&format!("{name} has no web port to publish"), ""));
     };
     if !domains.is_empty() {
+        let mut clean = Vec::new();
         for d in &domains {
-            if !util::valid_domain(d) {
-                cx.emit(
-                    Tag::Fail,
-                    &format!("`{d}` is not a domain name"),
-                    None,
-                    json!({"usage":true}),
-                );
-                return Ok(exit::USAGE);
+            match domain::clean(d) {
+                Some(c) => {
+                    if !clean.contains(&c) {
+                        clean.push(c);
+                    }
+                }
+                None => {
+                    cx.emit(
+                        Tag::Fail,
+                        &format!("`{d}` is not a domain name"),
+                        None,
+                        json!({"usage":true}),
+                    );
+                    return Ok(exit::USAGE);
+                }
             }
         }
-        public.domains = domains;
+        if let Some(code) = domain::refuse_claimed(cx, &clean, name)? {
+            return Ok(code);
+        }
+        public.domains = clean;
     }
     if public.domains.is_empty() {
         cx.emit(
@@ -1974,6 +2125,7 @@ mod tests {
             wait: 5,
             allow_unsafe: false,
             ignore_memory: false,
+            compose_text: None,
         }
     }
 
@@ -1990,6 +2142,7 @@ mod tests {
                 wait: a.wait,
                 allow_unsafe: a.allow_unsafe,
                 ignore_memory: a.ignore_memory,
+                compose: None,
                 list: false,
             },
         }
@@ -2062,6 +2215,138 @@ mod tests {
         assert!(has(&cx, "fail", "privileged"));
         assert!(!s.called("docker compose"), "nothing was started");
         assert!(!d.path().join("srv/apps/bad/stack.yml").exists());
+    }
+
+    fn pasted(name: &str, yaml: &str) -> DeployArgs {
+        let mut a = deploy_args("-");
+        a.source = None;
+        a.name = Some(name.into());
+        a.compose_text = Some(yaml.into());
+        a
+    }
+
+    #[test]
+    fn a_pasted_compose_cannot_publish_or_claim_names() {
+        let (mut cx, d, _s) = cx_with(sys());
+        let y = "services:\n  app:\n    image: x/y:1\n    ports: ['203.0.113.5:8080:80']\nx-firstboot:\n  public: { service: app, port: 80, domains: [panel.example.com], host_port: 22 }\n  ports: [{ service: app, port: 25565 }]\n";
+        assert_eq!(
+            deploy(&mut cx, pasted("kuma", y)).unwrap(),
+            0,
+            "{:?}",
+            tags(&cx)
+        );
+        assert!(has(&cx, "warn", "x-firstboot.public.domains is ignored"));
+        let stack = std::fs::read_to_string(d.path().join("srv/apps/kuma/stack.yml")).unwrap();
+        assert!(
+            !stack.contains("panel.example.com")
+                && !stack.contains("25565")
+                && !stack.contains("203.0.113.5")
+                && !stack.contains("0.0.0.0"),
+            "{stack}"
+        );
+        assert!(!d
+            .path()
+            .join("etc/nginx/conf.d/firstboot-apps/kuma.conf")
+            .exists());
+        assert!(!d.path().join("etc/firstboot/domains.json").exists());
+    }
+
+    #[test]
+    fn a_pasted_compose_with_a_bypass_is_refused_whatever_allow_unsafe_says() {
+        for risky in [
+            "    cap_add: [sys_admin]\n",
+            "    volumes: ['/srv/apps/kuma/../../..:/h']\n",
+            "    privileged: 'true'\n",
+            "    devices: ['/dev/sda:/dev/sda']\n",
+            "    env_file: /etc/shadow\n",
+        ] {
+            let (mut cx, d, s) = cx_with(sys());
+            let mut a = pasted(
+                "kuma",
+                &format!("services:\n  app:\n    image: x/y:1\n{risky}"),
+            );
+            a.allow_unsafe = true;
+            assert_eq!(deploy(&mut cx, a).unwrap(), 4, "{risky}");
+            assert!(!s.called("docker compose"), "{risky}");
+            assert!(!d.path().join("srv/apps/kuma/stack.yml").exists());
+        }
+        let (mut cx, _d, _s) = cx_with(sys());
+        let a = pasted("kuma", "services:\n  app:\n    image: x/y:1\n");
+        let mut a2 = a;
+        a2.name = None;
+        assert_eq!(
+            deploy(&mut cx, a2).unwrap(),
+            2,
+            "a pasted file needs --name"
+        );
+    }
+
+    #[test]
+    fn every_domain_is_validated_whatever_its_source() {
+        let (mut cx, d, _s) = cx_with(sys());
+        let f = d.path().join("c.yml");
+        std::fs::write(&f, "services:\n  app:\n    image: x/y:1\nx-firstboot:\n  public: { service: app, port: 80, domains: ['evil.com; return 301 x'] }\n").unwrap();
+        let mut a = deploy_args(&f.to_string_lossy());
+        a.name = Some("blog".into());
+        assert_eq!(deploy(&mut cx, a).unwrap(), 2);
+        assert!(!d.path().join("srv/apps/blog/stack.yml").exists());
+    }
+
+    #[test]
+    fn a_name_belongs_to_one_app() {
+        let (mut cx, d, _s) = cx_with(sys());
+        let mut a = deploy_args("uptime-kuma");
+        a.domains = vec!["status.example.com".into()];
+        run(deploy_opts(a), &mut cx);
+        let other = |name: &str, domain: &str| {
+            let mut a = deploy_args("ghcr.io/me/api:1.4.2");
+            a.name = Some(name.into());
+            a.port = Some(3000);
+            a.domains = vec![domain.into()];
+            a
+        };
+        for domain in ["status.example.com", "STATUS.example.com."] {
+            assert_eq!(
+                deploy(&mut cx, other("api", domain)).unwrap(),
+                4,
+                "{domain}"
+            );
+            assert!(has(&cx, "fail", "already belongs to the app uptime-kuma"));
+        }
+        assert!(!d.path().join("srv/apps/api/stack.yml").exists());
+        // `app expose` and `domain attach` refuse the same way
+        std::fs::create_dir_all(d.path().join("srv/apps/api")).unwrap();
+        std::fs::write(
+            d.path().join("srv/apps/api/stack.yml"),
+            "services:\n  app:\n    image: x/y:1\nx-firstboot:\n  public: { service: app, port: 80, host_port: 18002 }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            expose(&mut cx, "api", vec!["status.example.com".into()]).unwrap(),
+            4
+        );
+        assert!(
+            crate::cmd::domain::register(&mut cx, "status.example.com", Some("api")).is_err(),
+            "the list of names refuses to move a name to another app"
+        );
+        // the panel's names are never an app's
+        std::fs::create_dir_all(d.path().join("var/lib/firstboot")).unwrap();
+        std::fs::write(
+            d.path().join("var/lib/firstboot/domain.json"),
+            r#"{"mode":"dns","name":"example.org","issued_at":1}"#,
+        )
+        .unwrap();
+        for reserved in ["panel.example.org", "mcp.example.org", "example.org"] {
+            assert_eq!(
+                deploy(&mut cx, other("api", reserved)).unwrap(),
+                4,
+                "{reserved}"
+            );
+        }
+        assert!(
+            deploy(&mut cx, other("api", "api.example.org")).unwrap() <= 1,
+            "a name under the server's domain is free"
+        );
     }
 
     #[test]
@@ -2429,6 +2714,7 @@ mod tests {
                         wait: 1,
                         allow_unsafe: false,
                         ignore_memory: false,
+                        compose: None,
                         list: true
                     }
                 },

@@ -35,6 +35,16 @@ struct Args {
     /// Name of this server, shown in the authenticator app.
     #[arg(long, default_value = "srv-paris-01", env = "FIRSTBOOT_HOST")]
     host: String,
+
+    /// A name or address the panel answers to (the VPN address, the panel's name). Repeat it
+    /// or separate with commas. Loopback is always allowed. Any other Host is refused.
+    #[arg(
+        long = "allowed-host",
+        value_name = "HOST",
+        env = "FIRSTBOOT_ALLOWED_HOSTS",
+        value_delimiter = ','
+    )]
+    allowed_hosts: Vec<String>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -54,5 +64,6 @@ fn main() -> anyhow::Result<()> {
         firstboot_bin: a.firstboot_bin,
         secure_cookies: a.secure_cookies,
         host: a.host,
+        allowed_hosts: a.allowed_hosts,
     }))
 }

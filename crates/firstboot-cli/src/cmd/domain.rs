@@ -94,6 +94,11 @@ fn load(cx: &Cx) -> Result<Domains> {
 }
 
 pub fn register(cx: &mut Cx, name: &str, app: Option<&str>) -> Result<()> {
+    if let Some(a) = app {
+        if let Some(owner) = claimed_by_other(cx, name, a)? {
+            anyhow::bail!("{name} already belongs to {owner}");
+        }
+    }
     let mut d = load(cx)?;
     match d.domains.iter_mut().find(|x| x.name == name) {
         Some(x) => {
@@ -121,9 +126,74 @@ pub fn unregister_app(cx: &mut Cx, app: &str) -> Result<()> {
     Ok(())
 }
 
-fn clean(name: &str) -> Option<String> {
+pub fn clean(name: &str) -> Option<String> {
     let n = name.trim().trim_end_matches('.').to_lowercase();
     util::valid_domain(&n).then_some(n)
+}
+
+/// The name the panel and the MCP endpoint hang from (`/var/lib/firstboot/domain.json`), when there is one.
+fn server_domain(cx: &Cx) -> Option<String> {
+    let t = cx
+        .ctx
+        .read("/var/lib/firstboot/domain.json")
+        .ok()
+        .flatten()?;
+    let v: serde_json::Value = serde_json::from_str(&t).ok()?;
+    clean(v.get("name")?.as_str()?)
+}
+
+/// Who holds a name that `app` may not take: another app, the panel, the MCP endpoint or the server's own domain. A
+/// name belongs to one app, and the certificate in `/etc/firstboot/certs/<name>` goes with it.
+pub fn claimed_by_other(cx: &Cx, name: &str, app: &str) -> Result<Option<String>> {
+    let n = name.trim().trim_end_matches('.').to_lowercase();
+    if let Some(d) = server_domain(cx) {
+        for (reserved, who) in [
+            (d.clone(), "the server's own domain"),
+            (format!("panel.{d}"), "the panel"),
+            (format!("mcp.{d}"), "the MCP endpoint"),
+        ] {
+            if n == reserved {
+                return Ok(Some(who.into()));
+            }
+        }
+    }
+    if let Some(a) = load(cx)?
+        .domains
+        .iter()
+        .find(|x| x.name.eq_ignore_ascii_case(&n))
+        .and_then(|x| x.app.as_deref())
+        .filter(|a| *a != app)
+    {
+        return Ok(Some(format!("the app {a}")));
+    }
+    for other in common::app_names(cx).into_iter().filter(|o| o != app) {
+        if let Some(d) = common::load_stack(cx, &other)? {
+            if stack::x_of(&d)
+                .public
+                .is_some_and(|p| p.domains.iter().any(|d| d.eq_ignore_ascii_case(&n)))
+            {
+                return Ok(Some(format!("the app {other}")));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Refuses (exit code 4) when one of the names belongs to someone else.
+pub fn refuse_claimed(cx: &mut Cx, names: &[String], app: &str) -> Result<Option<i32>> {
+    for n in names {
+        if let Some(owner) = claimed_by_other(cx, n, app)? {
+            let hint = if owner.starts_with("the app") {
+                format!("firstboot domain remove {n} first")
+            } else {
+                "pick another name".to_string()
+            };
+            return Ok(Some(
+                cx.refuse(&format!("{n} already belongs to {owner}"), &hint),
+            ));
+        }
+    }
+    Ok(None)
 }
 
 /// This server's own public addresses: the ones given, else the global addresses of its interfaces.
@@ -245,7 +315,7 @@ fn check(
     };
     ok &= probe(cx, &n, "name");
     if wildcard {
-        let rnd = format!("fb-check-{}.{n}", util::random_hex(4));
+        let rnd = format!("fb-check-{}.{n}", util::random_hex(4)?);
         ok &= probe(cx, &rnd, "wildcard");
     }
     if !ok {
@@ -290,20 +360,8 @@ fn attach(cx: &mut Cx, app: &str, names: Vec<String>) -> Result<i32> {
         ));
     };
     // a name belongs to one app
-    for n in &domains {
-        for other in common::app_names(cx).into_iter().filter(|o| o != app) {
-            if let Some(d) = common::load_stack(cx, &other)? {
-                if stack::x_of(&d)
-                    .public
-                    .is_some_and(|p| p.domains.contains(n))
-                {
-                    return Ok(cx.refuse(
-                        &format!("{n} already belongs to {other}"),
-                        &format!("firstboot domain remove {n} first"),
-                    ));
-                }
-            }
-        }
+    if let Some(code) = refuse_claimed(cx, &domains, app)? {
+        return Ok(code);
     }
     for n in &domains {
         if !public.domains.contains(n) {

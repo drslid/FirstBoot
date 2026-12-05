@@ -243,27 +243,36 @@ pub fn is_private(ip: IpAddr) -> bool {
     }
 }
 
-/// Random bytes from the kernel, as lowercase hex.
-pub fn random_hex(bytes: usize) -> String {
+/// Random bytes from the kernel. It fails, instead of returning zeros, when `/dev/urandom` cannot be read: a token or
+/// a password made of zeros would be known to everybody.
+fn random_bytes(n: usize) -> anyhow::Result<Vec<u8>> {
+    random_bytes_from("/dev/urandom", n)
+}
+
+fn random_bytes_from(source: &str, n: usize) -> anyhow::Result<Vec<u8>> {
     use std::io::Read;
-    let mut buf = vec![0u8; bytes];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut buf);
-    }
-    buf.iter().map(|b| format!("{b:02x}")).collect()
+    let mut buf = vec![0u8; n];
+    std::fs::File::open(source)
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .map_err(|e| anyhow::anyhow!("cannot read random bytes from {source}: {e}"))?;
+    Ok(buf)
+}
+
+/// Random bytes from the kernel, as lowercase hex.
+pub fn random_hex(bytes: usize) -> anyhow::Result<String> {
+    Ok(random_bytes(bytes)?
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
 }
 
 /// A readable random secret (letters and digits).
-pub fn random_secret(len: usize) -> String {
-    use std::io::Read;
+pub fn random_secret(len: usize) -> anyhow::Result<String> {
     const ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    let mut buf = vec![0u8; len];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut buf);
-    }
-    buf.iter()
+    Ok(random_bytes(len)?
+        .iter()
         .map(|b| ALPHABET[*b as usize % ALPHABET.len()] as char)
-        .collect()
+        .collect())
 }
 
 /// The first dotted number of a version output (`nginx version: nginx/1.24.0 (Ubuntu)` gives `1.24.0`).
@@ -282,6 +291,18 @@ pub fn first_version(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn randomness_is_never_zeros() {
+        assert_eq!(random_hex(32).unwrap().len(), 64);
+        assert_ne!(random_hex(16).unwrap(), random_hex(16).unwrap());
+        assert_eq!(random_secret(32).unwrap().len(), 32);
+        assert!(random_bytes_from("/nonexistent/urandom", 8).is_err());
+        assert!(
+            random_bytes_from("/dev/null", 8).is_err(),
+            "a source that gives too little is an error, not zeros"
+        );
+    }
 
     #[test]
     fn durations() {

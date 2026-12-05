@@ -81,6 +81,7 @@ async fn main() -> anyhow::Result<()> {
         refresh_current: None,
         refresh_previous: vec![],
         refresh_expires_at: 0,
+        cred_version: None,
     };
     let gid = grant.grant_id.clone();
     st.clients.create_grant(grant, 3600)?;

@@ -18,8 +18,12 @@ pub enum Kind {
     Domain,
     Image,
     Duration,
+    /// A duration of at most 24 hours.
+    DayDuration,
     Label,
     Address,
+    /// One public address (no range).
+    Host,
     Component,
     Text(usize),
     Int(i64, i64),
@@ -100,12 +104,6 @@ const DOMAIN_OPT: Param = p(
     Kind::Domain,
     false,
     "Public domain name, for example \"shop.example.com\"",
-);
-const FOR_OPT: Param = p(
-    "for",
-    Kind::Duration,
-    false,
-    "How long it lasts: 30m, 12h or 7d. Empty means until removed",
 );
 
 pub static TOOLS: &[ToolDef] = &[
@@ -464,9 +462,9 @@ pub static TOOLS: &[ToolDef] = &[
         summary: |c| format!("Block the domain {}", c.req("domain")),
     },
     ToolDef {
-        name: "trust_add",
-        title: "Trust an address",
-        description: "Adds an address that is never banned by the defence. Needs the owner's approval.",
+        name: "ban_add",
+        title: "Ban an address",
+        description: "Blocks one address from reaching the server, for at most 24 hours (a range, or a longer ban, is done by the owner at the command line). Needs the owner's approval.",
         scope: Scope::Security,
         read_only: false,
         destructive: false,
@@ -476,43 +474,11 @@ pub static TOOLS: &[ToolDef] = &[
         untrusted: false,
         deployer_ok: false,
         params: &[
-            p("address", Kind::Address, true, "A public IP address or range"),
-            FOR_OPT,
-            p("reason", Kind::Text(200), false, "Why, in a few words"),
+            p("address", Kind::Host, true, "One public IP address (not a range)"),
+            p("for", Kind::DayDuration, true, "How long the ban lasts: 30m, 12h or 1d, at most 24 hours"),
         ],
-        argv: |c| {
-            let mut v = sv(&["trust", "add", c.req("address")]);
-            if let Some(f) = c.get("for") {
-                v.extend(sv(&["--for", f]));
-            }
-            if let Some(r) = c.get("reason") {
-                v.extend(sv(&["--reason", r]));
-            }
-            v
-        },
-        summary: |c| format!("Never ban the address {}", c.req("address")),
-    },
-    ToolDef {
-        name: "ban_add",
-        title: "Ban an address",
-        description: "Blocks an address from reaching the server. Needs the owner's approval.",
-        scope: Scope::Security,
-        read_only: false,
-        destructive: false,
-        idempotent: true,
-        open_world: false,
-        approval: Approval::Always,
-        untrusted: false,
-        deployer_ok: false,
-        params: &[p("address", Kind::Address, true, "A public IP address or range"), FOR_OPT],
-        argv: |c| {
-            let mut v = sv(&["ban", "add", c.req("address")]);
-            if let Some(f) = c.get("for") {
-                v.extend(sv(&["--for", f]));
-            }
-            v
-        },
-        summary: |c| format!("Ban the address {}", c.req("address")),
+        argv: |c| sv(&["ban", "add", c.req("address"), "--for", c.req("for")]),
+        summary: |c| format!("Ban the address {} for {}", c.req("address"), c.req("for")),
     },
     ToolDef {
         name: "update_apply",
@@ -700,11 +666,16 @@ fn schema_of(p: &Param) -> Value {
             s.insert("pattern".into(), json!("^[1-9][0-9]{0,3}[mhd]$"));
             s.insert("maxLength".into(), json!(5));
         }
+        Kind::DayDuration => {
+            s.insert("type".into(), json!("string"));
+            s.insert("pattern".into(), json!("^([1-9][0-9]{0,3}[mh]|1d)$"));
+            s.insert("maxLength".into(), json!(5));
+        }
         Kind::Label => {
             s.insert("type".into(), json!("string"));
             s.insert("maxLength".into(), json!(40));
         }
-        Kind::Address => {
+        Kind::Address | Kind::Host => {
             s.insert("type".into(), json!("string"));
             s.insert("maxLength".into(), json!(50));
         }
@@ -743,8 +714,10 @@ fn check_value(p: &Param, v: &Value) -> Result<String, Invalid> {
                 Kind::Domain => validate::domain(s),
                 Kind::Image => validate::image(s),
                 Kind::Duration => validate::duration(s),
+                Kind::DayDuration => validate::day_duration(s),
                 Kind::Label => validate::label(s),
                 Kind::Address => validate::public_address(s),
+                Kind::Host => validate::public_host(s),
                 Kind::Component => validate::component_name(s),
                 Kind::Text(max) => validate::text(s, max),
                 Kind::Bool | Kind::Int(..) => unreachable!(),
@@ -852,11 +825,8 @@ mod tests {
             ("vpn_revoke", json!({"name":"Phone"})),
             ("block_allow", json!({"domain":"example.org"})),
             ("block_deny", json!({"domain":"ads.example.net"})),
-            (
-                "trust_add",
-                json!({"address":"9.9.9.9","for":"30d","reason":"office"}),
-            ),
             ("ban_add", json!({"address":"8.8.4.4","for":"1d"})),
+            ("ban_add", json!({"address":"8.8.4.4/32","for":"90m"})),
             ("update_apply", json!({"component":"blocky"})),
         ];
         for (name, args) in samples {

@@ -267,8 +267,12 @@ async fn run_inner(
         Ok(Ok(v)) => v,
     };
     let mut data = data;
-    if name == "list_apps" && !p.apps.is_empty() {
-        filter_apps(&mut data, &p.apps);
+    if !p.apps.is_empty() {
+        match name {
+            "list_apps" => filter_apps(&mut data, &p.apps),
+            "server_status" => filter_status(&mut data, &p.apps),
+            _ => {}
+        }
     }
     let out = envelope(def, data, dry);
     if let Some(key) = idem_key {
@@ -342,16 +346,19 @@ fn approval_status(st: &AppState, p: &Principal, args: &Checked) -> Outcome {
     }
 }
 
+/// Does this record name one of the apps? The command line puts the app in `name`, `app` or (in
+/// boot-line records) `message`.
+fn names_app(item: &Value, allowed: &[String]) -> bool {
+    ["name", "app", "message"].iter().any(|k| {
+        item.get(*k)
+            .and_then(Value::as_str)
+            .is_some_and(|n| allowed.iter().any(|a| a == n))
+    })
+}
+
 /// Keep only the apps this grant may see, in `[...]` or `{"apps": [...]}` answers.
 fn filter_apps(v: &mut Value, allowed: &[String]) {
-    // The command line names an app in `name`, `app` or (in boot-line records) `message`.
-    let keep = |item: &Value| {
-        ["name", "app", "message"].iter().any(|k| {
-            item.get(*k)
-                .and_then(Value::as_str)
-                .is_some_and(|n| allowed.iter().any(|a| a == n))
-        })
-    };
+    let keep = |item: &Value| names_app(item, allowed);
     match v {
         Value::Array(a) => a.retain(keep),
         Value::Object(m) => {
@@ -360,6 +367,20 @@ fn filter_apps(v: &mut Value, allowed: &[String]) {
             }
         }
         _ => {}
+    }
+}
+
+/// `server_status` for a grant limited to some apps: the records about other apps and their domains
+/// are dropped, and so are the `next` hints, which can name any app. The rest (services, backups,
+/// summary) stays.
+fn filter_status(v: &mut Value, allowed: &[String]) {
+    match v {
+        Value::Array(a) => a.retain(|item| match item.get("kind").and_then(Value::as_str) {
+            Some("app" | "domain") => names_app(item, allowed),
+            Some("next") => false,
+            _ => true,
+        }),
+        other => filter_apps(other, allowed),
     }
 }
 
@@ -447,5 +468,40 @@ mod tests {
         let mut a = json!([{"name":"x"},{"name":"shop"}]);
         filter_apps(&mut a, &["shop".to_string()]);
         assert_eq!(a.as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn status_of_a_limited_grant_shows_only_its_apps() {
+        let mut v = json!([
+            {"kind":"service","id":"vpn","state":"active"},
+            {"kind":"app","name":"shop","message":"shop","running":1},
+            {"kind":"app","name":"blog","message":"blog","running":1},
+            {"kind":"domain","name":"blog.example.com","app":"blog"},
+            {"kind":"domain","name":"shop.example.com","app":"shop"},
+            {"kind":"next","message":"firstboot app logs blog"},
+            {"kind":"summary","needs_attention":0}
+        ]);
+        filter_status(&mut v, &["shop".to_string()]);
+        let kinds: Vec<(&str, &str)> = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                (
+                    i["kind"].as_str().unwrap(),
+                    i["name"].as_str().unwrap_or(""),
+                )
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("service", ""),
+                ("app", "shop"),
+                ("domain", "shop.example.com"),
+                ("summary", "")
+            ]
+        );
+        assert!(!v.to_string().contains("blog"));
     }
 }

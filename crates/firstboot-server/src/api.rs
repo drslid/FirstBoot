@@ -1,7 +1,7 @@
 //! The JSON API under `/api`: private endpoints for the panel, not a public interface.
 
 use crate::audit::Audit;
-use crate::auth::{self, Auth, AuthError, Role, User};
+use crate::auth::{self, Auth, AuthError, Role, RoleChange, User};
 use crate::backend::{
     Action, Backend, BackendError, DeploySpec, NewDevice, Outcome, Query, QueryFilter,
 };
@@ -27,6 +27,8 @@ struct UndoSlot {
     id: u64,
     expires: u64,
     by: String,
+    /// What Undo runs: the opposite of the action. `firstboot undo` is never called.
+    inverse: Action,
 }
 
 type Job = Box<dyn FnOnce() + Send>;
@@ -42,6 +44,55 @@ pub struct AppState {
     /// and a flood of sign-ins cannot multiply it.
     hash_tx: Mutex<std::sync::mpsc::Sender<Job>>,
     setup_token: Option<std::path::PathBuf>,
+    hosts: Option<HostPolicy>,
+}
+
+/// The names a request may be addressed to. A browser that was lured to a hostile site can be
+/// made to send requests to the panel's address under the attacker's own name (DNS rebinding);
+/// refusing every name the panel does not know closes that door before sign-in or CSRF checks.
+#[derive(Debug, Clone)]
+pub struct HostPolicy {
+    names: Vec<String>,
+    /// No `--allowed-host` was given: an IP address is accepted as it is (a browser cannot be
+    /// rebound onto one), so a panel started by an older unit keeps working.
+    any_ip: bool,
+}
+
+/// The host of a `Host` header: lower case, without port, brackets or a trailing dot.
+fn bare_host(raw: &str) -> String {
+    let raw = raw.trim().to_ascii_lowercase();
+    let host = match raw.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(""),
+        None => match raw.rsplit_once(':') {
+            Some((h, _)) if !h.contains(':') => h,
+            _ => raw.as_str(),
+        },
+    };
+    host.trim_end_matches('.').to_string()
+}
+
+impl HostPolicy {
+    /// `allowed` are the names and addresses given with `--allowed-host`; `panel_name` is the
+    /// server's own name (`--host`). Loopback is always allowed (development, the socket).
+    pub fn new(allowed: &[String], panel_name: &str) -> Self {
+        let mut names: Vec<String> = allowed.iter().map(|h| bare_host(h)).collect();
+        names.push(bare_host(panel_name));
+        Self {
+            names,
+            any_ip: allowed.is_empty(),
+        }
+    }
+
+    pub fn permits(&self, raw: &str) -> bool {
+        let host = bare_host(raw);
+        if host.is_empty() {
+            return false;
+        }
+        let ip = host.parse::<std::net::IpAddr>().ok();
+        host == "localhost"
+            || ip.is_some_and(|ip| ip.is_loopback() || self.any_ip)
+            || self.names.contains(&host)
+    }
 }
 
 impl AppState {
@@ -71,7 +122,15 @@ impl AppState {
             undo: Mutex::new((0, None)),
             hash_tx: Mutex::new(tx),
             setup_token: None,
+            hosts: None,
         }
+    }
+
+    /// Refuse every request whose `Host` (and, behind the proxy, `X-Forwarded-Host`) is not
+    /// allowed by the policy. Without it every name is accepted (demo, tests).
+    pub fn with_host_policy(mut self, policy: HostPolicy) -> Self {
+        self.hosts = Some(policy);
+        self
     }
 
     /// The file that holds the first-run setup token; it is deleted once the first owner exists.
@@ -243,6 +302,15 @@ impl FromRequestParts<Ctx> for Session {
 }
 
 impl Ctx {
+    /// The address nginx saw, as `X-Real-IP`. Only the proxy on the socket is believed.
+    fn source(&self, h: &HeaderMap) -> Option<String> {
+        if !self.proxied {
+            return None;
+        }
+        let v = h.get("x-real-ip")?.to_str().ok()?.trim();
+        v.parse::<std::net::IpAddr>().ok().map(|ip| ip.to_string())
+    }
+
     fn secure(&self, h: &HeaderMap) -> bool {
         self.s.secure_cookies
             || (self.proxied
@@ -305,6 +373,7 @@ async fn run_query(ctx: &Ctx, u: &User, q: Query) -> Result<Value, ApiError> {
     if !q.allowed_for(u.role) {
         return Err(ApiError::forbidden());
     }
+    q.validate()?;
     let b = ctx.s.backend.clone();
     Ok(blocking(move || b.query(&q)).await??)
 }
@@ -313,15 +382,28 @@ async fn read(ctx: &Ctx, u: &User, q: Query) -> ApiResult {
     ok(run_query(ctx, u, q).await?)
 }
 
+/// Whether a deployer holds a grant for the app (`*` is every app).
+fn has_grant(u: &User, app: &str) -> bool {
+    u.grants.iter().any(|g| g == "*" || g == app)
+}
+
+/// An app a deployer has no grant for does not exist as far as they can tell.
+fn app_visible(u: &User, app: &str) -> Result<(), ApiError> {
+    if u.role != Role::Deployer || has_grant(u, app) {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        StatusCode::NOT_FOUND,
+        "not_found",
+        format!("no app named {app}"),
+    ))
+}
+
 fn allowed(u: &User, a: &Action) -> bool {
     match u.role {
         Role::Owner => true,
         Role::Viewer => false,
-        Role::Deployer => {
-            a.deployer_ok()
-                && a.app()
-                    .is_some_and(|app| u.grants.iter().any(|g| g == "*" || g == app))
-        }
+        Role::Deployer => a.deployer_ok() && a.app().is_some_and(|app| has_grant(u, app)),
     }
 }
 
@@ -329,7 +411,12 @@ async fn run_action(ctx: &Ctx, u: &User, a: Action) -> Result<(Outcome, Option<V
     let line = a.describe();
     if !allowed(u, &a) {
         ctx.s.audit.record(&u.name, &line, "denied");
-        return Err(ApiError::forbidden());
+        return Err(match a.owner_only_option() {
+            Some(why) if u.role == Role::Deployer => {
+                ApiError::new(StatusCode::FORBIDDEN, "forbidden", why)
+            }
+            _ => ApiError::forbidden(),
+        });
     }
     a.validate()?;
     let b = ctx.s.backend.clone();
@@ -355,12 +442,13 @@ async fn run_action(ctx: &Ctx, u: &User, a: Action) -> Result<(Outcome, Option<V
     }
     let now = auth::unix_now();
     let mut slot = ctx.s.undo.lock().unwrap_or_else(|e| e.into_inner());
-    let undo = outcome.undo.map(|label| {
+    let undo = a.undo_offer().map(|(label, inverse)| {
         slot.0 += 1;
         slot.1 = Some(UndoSlot {
             id: slot.0,
             expires: now + UNDO_SECONDS,
             by: u.name.clone(),
+            inverse,
         });
         json!({"id": slot.0, "label": label, "ttl": UNDO_SECONDS})
     });
@@ -416,11 +504,15 @@ async fn login(State(ctx): State<Ctx>, headers: HeaderMap, Json(b): Json<LoginBo
     }
     let auth_ctx = ctx.clone();
     let name = b.username.trim().to_lowercase();
+    let source = ctx.source(&headers);
     let result = hashed(&ctx, move || {
-        auth_ctx
-            .s
-            .auth
-            .login(&b.username, &b.password, &b.code, auth::unix_now())
+        auth_ctx.s.auth.login_from(
+            source.as_deref(),
+            &b.username,
+            &b.password,
+            &b.code,
+            auth::unix_now(),
+        )
     })
     .await?;
     match result {
@@ -469,13 +561,13 @@ struct PasswordBody {
 
 async fn change_password(
     State(ctx): State<Ctx>,
-    Session(u, _): Session,
+    Session(u, token): Session,
     Json(b): Json<PasswordBody>,
 ) -> ApiResult {
     let c = ctx.clone();
     let name = u.name.clone();
     hashed(&ctx, move || {
-        c.s.auth.change_password(&name, &b.current, &b.new)
+        c.s.auth.change_password(&name, &b.current, &b.new, &token)
     })
     .await?
     .map_err(auth_error)?;
@@ -563,25 +655,27 @@ async fn setup_finish(
 async fn home(State(ctx): State<Ctx>, Session(u, _): Session) -> ApiResult {
     let mut v = run_query(&ctx, &u, Query::Home).await?;
     if u.role == Role::Deployer {
-        // A deployer sees the apps, not the devices or the defence.
+        // A deployer sees its apps, not the devices or the defence.
         for k in ["devices", "components", "attention"] {
             v[k] = json!([]);
         }
         v["updates_waiting"] = json!(0);
+        retain_granted(&u, &mut v);
     }
     ok(v)
+}
+
+/// Keeps the apps of `v["apps"]` a deployer holds a grant for.
+fn retain_granted(u: &User, v: &mut Value) {
+    if let Some(list) = v.get_mut("apps").and_then(Value::as_array_mut) {
+        list.retain(|a| a["name"].as_str().is_some_and(|n| has_grant(u, n)));
+    }
 }
 
 async fn apps(State(ctx): State<Ctx>, Session(u, _): Session) -> ApiResult {
     let mut v = run_query(&ctx, &u, Query::Apps).await?;
     if u.role == Role::Deployer {
-        if let Some(list) = v.get_mut("apps").and_then(Value::as_array_mut) {
-            list.retain(|a| {
-                a["name"]
-                    .as_str()
-                    .is_some_and(|n| u.grants.iter().any(|g| g == "*" || g == n))
-            });
-        }
+        retain_granted(&u, &mut v);
     }
     ok(v)
 }
@@ -591,6 +685,7 @@ async fn app_detail(
     Session(u, _): Session,
     Path(name): Path<String>,
 ) -> ApiResult {
+    app_visible(&u, &name)?;
     read(&ctx, &u, Query::App { name }).await
 }
 
@@ -605,6 +700,7 @@ async fn app_logs(
     Path(name): Path<String>,
     UrlQuery(p): UrlQuery<LogsParams>,
 ) -> ApiResult {
+    app_visible(&u, &name)?;
     let lines = p.lines.unwrap_or(200).clamp(1, 1000);
     read(&ctx, &u, Query::AppLogs { name, lines }).await
 }
@@ -798,24 +894,35 @@ async fn query_log(
 /// The live DNS log: one server-sent-events stream that follows the log while the screen is open.
 async fn query_stream(
     State(ctx): State<Ctx>,
-    Session(u, _): Session,
+    Session(u, token): Session,
     UrlQuery(p): UrlQuery<LogParams>,
 ) -> Result<Response, ApiError> {
     let mut f = p.filter();
-    if !Query::QueryLog(f.clone()).allowed_for(u.role) {
+    let first = Query::QueryLog(f.clone());
+    if !first.allowed_for(u.role) {
         return Err(ApiError::forbidden());
     }
+    first.validate()?;
     f.limit = 100;
-    let backend = ctx.s.backend.clone();
     let last = f.after.unwrap_or(0);
     let stream = futures_util::stream::unfold(
-        (backend, f, last, true),
-        |(backend, mut f, mut last, first)| async move {
+        (ctx, token, f, last, true),
+        |(ctx, token, mut f, mut last, first)| async move {
             if !first {
                 tokio::time::sleep(Duration::from_millis(1500)).await;
             }
+            // The sign-in is checked on every tick: a sign-out, a password change, a lower
+            // role or an expiry ends the stream. Peeking does not keep an idle session alive.
+            let still_allowed = ctx
+                .s
+                .auth
+                .session_peek(&token, auth::unix_now())
+                .is_some_and(|u| Query::QueryLog(f.clone()).allowed_for(u.role));
+            if !still_allowed {
+                return None;
+            }
             f.after = Some(last);
-            let (b, q) = (backend.clone(), Query::QueryLog(f.clone()));
+            let (b, q) = (ctx.s.backend.clone(), Query::QueryLog(f.clone()));
             let rows = tokio::task::spawn_blocking(move || b.query(&q))
                 .await
                 .ok()
@@ -838,7 +945,7 @@ async fn query_stream(
             };
             Some((
                 Ok::<_, std::convert::Infallible>(ev),
-                (backend, f, last, false),
+                (ctx, token, f, last, false),
             ))
         },
     );
@@ -1141,27 +1248,28 @@ async fn user_update(
     owner_only(&u)?;
     let role = Role::parse(&b.role)
         .ok_or_else(|| ApiError::invalid("The role is owner, deployer or viewer."))?;
-    let target = ctx
-        .s
-        .auth
-        .user(&name)
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "No such user."))?;
-    let owners = ctx
-        .s
-        .auth
-        .users()
-        .iter()
-        .filter(|x| x.role == Role::Owner)
-        .count();
-    if target.role == Role::Owner && role != Role::Owner && owners <= 1 {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "refused",
-            "The last owner keeps the owner role.",
-        ));
+    for g in &b.grants {
+        if g != "*" {
+            crate::backend::check_name(g).map_err(ApiError::from)?;
+        }
     }
-    ctx.s.auth.set_role(&name, role, b.grants);
-    ctx.s.auth.revoke_sessions(&name);
+    match ctx.s.auth.change_role(&name, role, b.grants) {
+        RoleChange::Done => {}
+        RoleChange::NoSuchUser => {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "No such user.",
+            ))
+        }
+        RoleChange::LastOwner => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "refused",
+                "The last owner keeps the owner role.",
+            ))
+        }
+    }
     ctx.s
         .audit
         .record(&u.name, &format!("user.role {name} {}", b.role), "ok");
@@ -1212,7 +1320,7 @@ async fn search(
             a["name"].as_str().unwrap_or(""),
             a["domain"].as_str().unwrap_or(""),
         );
-        if u.role == Role::Deployer && !u.grants.iter().any(|g| g == "*" || g == name) {
+        if u.role == Role::Deployer && !has_grant(&u, name) {
             continue;
         }
         if hit(name) || hit(domain) {
@@ -1266,32 +1374,74 @@ async fn undo(
     Session(u, _): Session,
     Json(b): Json<UndoBody>,
 ) -> ApiResult {
-    {
+    let inverse = {
         let mut slot = ctx.s.undo.lock().unwrap_or_else(|e| e.into_inner());
         let valid = slot.1.as_ref().is_some_and(|s| {
             s.id == b.id
                 && s.expires >= auth::unix_now()
                 && (s.by == u.name || u.role == Role::Owner)
         });
-        if !valid {
-            return Err(ApiError::new(
-                StatusCode::GONE,
-                "expired",
-                "It is too late to undo that.",
-            ));
+        match slot.1.take_if(|_| valid) {
+            Some(s) => s.inverse,
+            None => {
+                return Err(ApiError::new(
+                    StatusCode::GONE,
+                    "expired",
+                    "It is too late to undo that.",
+                ))
+            }
         }
-        slot.1 = None;
-    }
+    };
+    let line = format!("undo {}", inverse.describe());
+    inverse.validate()?;
     let backend = ctx.s.backend.clone();
-    blocking(move || backend.undo()).await??;
-    ctx.s.audit.record(&u.name, "undo", "ok");
+    match blocking(move || backend.act(&inverse)).await? {
+        Ok(_) => ctx.s.audit.record(&u.name, &line, "ok"),
+        Err(e) => {
+            ctx.s.audit.record(&u.name, &line, "failed");
+            return Err(e.into());
+        }
+    }
     ok(json!({"ok": true}))
 }
 
 // ---- middleware and router ---------------------------------------------------------------------------
 
+/// Host check, before anything else looks at the request: the `Host` header (and, from the
+/// proxy only, `X-Forwarded-Host`) must be a name this panel is served under.
+async fn host_guard(State(ctx): State<Ctx>, req: Request, next: Next) -> Response {
+    let Some(policy) = &ctx.s.hosts else {
+        return next.run(req).await;
+    };
+    let h = req.headers();
+    let text =
+        |n: &str| -> Vec<Option<&str>> { h.get_all(n).iter().map(|v| v.to_str().ok()).collect() };
+    let mut hosts = text("host");
+    if hosts.is_empty() {
+        hosts.push(req.uri().authority().map(|a| a.as_str()));
+    }
+    let mut fine = hosts.len() == 1;
+    if ctx.proxied {
+        // A list is a chain of proxies: every name in it has to be ours.
+        for v in text("x-forwarded-host") {
+            fine &= v.is_some_and(|v| v.split(',').all(|x| policy.permits(x)));
+        }
+    }
+    fine &= hosts.iter().all(|v| v.is_some_and(|v| policy.permits(v)));
+    if !fine {
+        return ApiError::new(
+            StatusCode::MISDIRECTED_REQUEST,
+            "bad_host",
+            "This panel does not answer to that name.",
+        )
+        .into_response();
+    }
+    next.run(req).await
+}
+
 /// CSRF: a change must come from this site. The `Origin` header (or, for older clients,
-/// `Sec-Fetch-Site`) has to name the host the request was sent to.
+/// `Sec-Fetch-Site`) has to name the host the request was sent to. `X-Forwarded-Host` counts
+/// only when the request came through the proxy on the Unix socket.
 async fn csrf(State(ctx): State<Ctx>, req: Request, next: Next) -> Response {
     if !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
         let h = req.headers();
@@ -1437,6 +1587,7 @@ pub fn router(state: Arc<AppState>, proxied: bool) -> Router {
         .nest("/api", api)
         .fallback(static_files)
         .layer(middleware::from_fn_with_state(ctx.clone(), csrf))
+        .layer(middleware::from_fn_with_state(ctx.clone(), host_guard))
         .layer(middleware::from_fn(security_headers))
         .with_state(ctx)
 }

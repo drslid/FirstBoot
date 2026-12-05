@@ -21,7 +21,9 @@ Every path not in this table answers 404. A request whose `Host` is not the publ
 | `/token` | POST | Authorization code exchange with PKCE S256, and refresh with rotation and reuse detection |
 | `/revoke` | POST | Token revocation (RFC 7009) |
 
-Redirect URIs accepted at registration: `https://chatgpt.com/connector_platform_oauth_redirect`, `https://chatgpt.com/connector/oauth/<id>`, `https://claude.ai/api/mcp/auth_callback`, loopback addresses with any port if the server runs with `--allow-loopback-redirects` (Claude Code), and exact URIs you add with `--redirect-uri`. Clients whose `client_id` is an HTTPS URL (Client ID Metadata Documents) are fetched only from `chatgpt.com` and `claude.ai`, or from hosts you add with `--cimd-host`, with an SSRF guard.
+Redirect URIs accepted at registration: `https://chatgpt.com/connector_platform_oauth_redirect`, `https://claude.ai/api/mcp/auth_callback`, loopback addresses with any port if the server runs with `--allow-loopback-redirects` (Claude Code), and exact URIs you add with `--redirect-uri`. ChatGPT's per-connector form `https://chatgpt.com/connector/oauth/<id>` is accepted only as an exact `--redirect-uri`, or for any id with `--allow-chatgpt-callback-ids` (every ChatGPT user has such an address). Clients whose `client_id` is an HTTPS URL (Client ID Metadata Documents) are fetched only from `chatgpt.com` and `claude.ai`, or from hosts you add with `--cimd-host`, with an SSRF guard.
+
+The consent page shows the full return address, the client ID, its registration time and whether an app with that client ID was approved before, and the owner must tick a box saying they started the connection. Sign-in is counted per user: every 5th wrong try in a row locks the user (5 minutes, then 30 minutes, 2 hours, 6 hours) in the sign-in page and in `approvals approve|deny` alike, with an `alert` line in the audit log; more than 60 failed tries in an hour close sign-in until the hour is over. A grant is checked against `users.json` on every request and refresh and revoked when the user is missing, disabled, demoted or has new credentials.
 
 Access tokens are JWTs signed with Ed25519 (`alg: EdDSA`), valid for 10 minutes. A token naming another algorithm, `none` included, is refused. Refresh tokens last 30 days.
 
@@ -35,7 +37,7 @@ A static token made with `firstboot mcp grant <name>` (`fbmcp_` and 64 hex digit
 | `operate` | Restart an app, run a backup now |
 | `deploy` | Deploy, update and roll back apps. Includes `operate` |
 | `network` | Add and remove VPN devices, allow or block websites |
-| `security` | Change trusted and banned addresses |
+| `security` | Ban one address for up to 24 hours |
 | `admin` | Everything above, plus component updates |
 
 The sign-in page offers all six. `firstboot mcp grant --scope` takes `read`, `operate`, `deploy` and `admin`, with a default of `read`, an expiry of 30 days by default and 90 days at most with `admin`.
@@ -52,7 +54,7 @@ A tool that the caller may not use is not listed at all. If it is called anyway,
 
 ## The tools
 
-The server has 23 tools. Each one is a row in a table with a closed schema: unknown arguments are refused (`additionalProperties: false`), every value is validated and ends up as one argument of a fixed `firstboot` command, never as a shell string. The server adds `--yes` for a real change and `--dry-run` for a preview, and never passes `--reveal`.
+The server has 22 tools. Each one is a row in a table with a closed schema: unknown arguments are refused (`additionalProperties: false`), every value is validated and ends up as one argument of a fixed `firstboot` command, never as a shell string. The server adds `--yes` for a real change and `--dry-run` for a preview, and never passes `--reveal`.
 
 Hints: **R** read-only, **D** destructive, **I** idempotent, **W** open-world (it contacts something outside the server). **Untrusted** means the result carries text written by others, and the envelope says so.
 
@@ -85,13 +87,14 @@ Hints: **R** read-only, **D** destructive, **I** idempotent, **W** open-world (i
 | `vpn_revoke` | `network` | D I | always | no | `name` | `vpn revoke <name>` |
 | `block_allow` | `network` | I | always | no | `domain` | `block allow <domain>` |
 | `block_deny` | `network` | I | no | no | `domain` | `block deny <domain>` |
-| `trust_add` | `security` | I | always | no | `address`; `for`, `reason` | `trust add <address> [--for <time>] [--reason <text>]` |
-| `ban_add` | `security` | I | always | no | `address`; `for` | `ban add <address> [--for <time>]` |
+| `ban_add` | `security` | I | always | no | `address` (one address, no range); `for` (required, at most `24h`) | `ban add <address> --for <time>` |
 | `update_apply` | `admin` | D I W | always | no | `component` (empty means all) | `update apply [<component>]` |
 
 Every tool in this table also takes three optional control arguments: `dry_run` (preview, change nothing), `approval_id` (the id of an approval for exactly this call) and `idempotency_key` (up to 64 characters of letters, digits, `-` and `_`; repeating a call with the same key within 10 minutes returns the first result). Argument shapes: app names are lowercase letters, digits and `-` (up to 40), domains are public names (not IP addresses), images are references with an optional tag or digest (never a path), durations are like `30m`, `12h` or `7d`, and device names are up to 40 characters.
 
 `vpn_add` never returns a key or a file. It says where the owner can fetch the QR code in the panel.
+
+There is no tool to trust an address: an assistant cannot exempt an address from the defences. `ban_add` bans one public address (a `/32` or `/128` is accepted and written without the prefix, a wider range is refused) for a duration that must be given and is at most 24 hours, so a mistake ends by itself and an assistant cannot ban a whole network. The root helper enforces the same limits. Trusting an address, banning a range or banning for longer is done at the command line.
 
 ### How a call is judged
 
@@ -158,7 +161,7 @@ firstboot-mcp allowlist --fetch                    # nftables sets instead
 firstboot-mcp allowlist --fetch --nginx --extra 203.0.113.0/24
 ```
 
-It downloads OpenAI's published feed (`https://openai.com/chatgpt-connectors.json`), adds Anthropic's two IPv4 ranges (`160.79.104.0/21` and `153.61.208.0/20`, built in because Anthropic publishes no feed) and your `--extra` ranges, checks every prefix, and writes the file atomically. A broken feed is refused and the old file stays. Step 14 runs it daily from `firstboot-mcp-allowlist.timer` and reloads nginx. The list applies to `/mcp` only, not to `/authorize`, because the owner's browser comes from anywhere. If you use another client, set the answer `mcp_allow_any` to `true` (no list) or add its range with `--extra`.
+It downloads OpenAI's published feed (`https://openai.com/chatgpt-connectors.json`), adds Anthropic's two IPv4 ranges (`160.79.104.0/21` and `153.61.208.0/20`, built in because Anthropic publishes no feed) and your `--extra` ranges, checks every prefix, and writes the file atomically. A broken feed is refused and the old file stays. Step 14 runs it daily from `firstboot-mcp-allowlist.timer` as the `firstboot-mcp` user, which writes a candidate in its own folder; root then accepts only `allow <address>;` lines and a final `deny all;`, writes `/etc/firstboot/mcp/allow.root.conf` from the parsed addresses, and reloads nginx. nginx never includes a file the MCP user can write. The list applies to `/mcp` only, not to `/authorize`, because the owner's browser comes from anywhere. If you use another client, set the answer `mcp_allow_any` to `true` (no list) or add its range with `--extra`.
 
 ## Files
 
@@ -170,7 +173,9 @@ It downloads OpenAI's published feed (`https://openai.com/chatgpt-connectors.jso
 | `/etc/firstboot/panel/users.json` | The panel's users, read for sign-in and approvals |
 | `/var/lib/firstboot-mcp/signing.key` | The Ed25519 seed, mode `0600` |
 | `/var/lib/firstboot-mcp/approvals/<id>.json` | Pending, approved, denied and consumed approvals |
-| `/var/lib/firstboot-mcp/audit.jsonl` | One JSON line per event, rotated at 10 MB to `.1` |
+| `/var/lib/firstboot-mcp/audit.jsonl` | One JSON line per event of a signed-in owner or a valid token, rotated at 10 MB, four older files (`.1` to `.4`) |
+| `/var/lib/firstboot-mcp/audit-public.jsonl` | What unauthenticated requests cause, once a minute per address and event, at most 120 lines a minute; 2 MB, two files |
+| `/var/lib/firstboot-mcp/auth-state.json` | Per user: failed attempts, locks, last authenticator code used. Shared with `firstboot-mcp approvals` under `auth-state.json.lock` |
 | `/var/lib/firstboot-mcp/disabled` | The panic switch: the endpoint answers 503 while it exists |
 
 See [Files and paths](/FirstBoot/reference/files/) for the modes and owners.
@@ -198,6 +203,9 @@ With a public endpoint, the server also switches itself off when it denies 60 re
 | Concurrent commands | 4 |
 | Time for one call | 55 seconds |
 | Result size | 100,000 characters |
+| Client registrations | 10 a minute per address (burst 5), 30 a minute over all addresses (burst 10); at most 100 clients, and a client without a grant is not dropped before it is 10 minutes old |
+| Sign-in | 6 tries a minute per user and per address (a good sign-in gives its try back), 60 a minute overall; every 5th wrong try in a row locks the user for 5 minutes, 30 minutes, 2 hours, then 6 hours; 60 failed tries an hour overall close sign-in for the rest of the hour |
+| Public audit lines | once a minute per address and event, 120 a minute in all |
 | Access token | 10 minutes |
 | Refresh token | 30 days |
 | Authorization code | 60 seconds |

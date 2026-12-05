@@ -13,6 +13,8 @@
 //! an entry that is not revoked and not expired, and the registry is not `disabled`. It is the
 //! simple path for a client that can send a fixed header (Claude, an editor on the VPN). ChatGPT
 //! cannot use it: it only does OAuth. Unknown fields are ignored; this crate never writes the file.
+//! A missing file means no static token and nothing switched off; a file that exists but cannot be
+//! read or parsed switches the whole endpoint off (fail closed) until it is fixed.
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -56,6 +58,8 @@ pub struct StaticClient {
 struct Inner {
     stamp: Option<(SystemTime, u64)>,
     reg: Registry,
+    /// The file exists but cannot be read or understood: everything is off until it can.
+    broken: bool,
 }
 
 pub struct StaticTokens {
@@ -70,29 +74,37 @@ impl StaticTokens {
             inner: Mutex::new(Inner {
                 stamp: None,
                 reg: Registry::default(),
+                broken: false,
             }),
         }
     }
 
-    fn with<R>(&self, f: impl FnOnce(&Registry) -> R) -> R {
+    fn with<R>(&self, f: impl FnOnce(&Registry, bool) -> R) -> R {
         let mut g = self.inner.lock().unwrap();
         let stamp = std::fs::metadata(&self.path)
             .ok()
             .and_then(|m| Some((m.modified().ok()?, m.len())));
-        if stamp != g.stamp || stamp.is_none() {
-            // A file that is missing or unreadable means no static token works.
-            g.reg = std::fs::read(&self.path)
-                .ok()
-                .and_then(|raw| serde_json::from_slice(&raw).ok())
-                .unwrap_or_default();
+        if stamp != g.stamp || stamp.is_none() || g.broken {
+            // A file that is missing means no static token and nothing switched off. One that is
+            // there but unreadable or unparsable means no static token works and the endpoint is
+            // off (fail closed): it is not read again from a cached stamp, so a repair is seen at once.
+            (g.reg, g.broken) = match std::fs::read(&self.path) {
+                Ok(raw) => match serde_json::from_slice(&raw) {
+                    Ok(reg) => (reg, false),
+                    Err(_) => (Registry::default(), true),
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Registry::default(), false),
+                Err(_) => (Registry::default(), true),
+            };
             g.stamp = stamp;
         }
-        f(&g.reg)
+        let broken = g.broken;
+        f(&g.reg, broken)
     }
 
-    /// The registry says everything is off (`firstboot mcp disable`, or a lockdown).
+    /// The registry says everything is off (`firstboot mcp disable`, or a lockdown), or it cannot be read.
     pub fn disabled(&self) -> bool {
-        self.with(|r| r.disabled)
+        self.with(|r, broken| r.disabled || broken)
     }
 
     /// Check a presented token against the registry.
@@ -101,7 +113,10 @@ impl StaticTokens {
             return None;
         }
         let hash = util::sha256_hex(token.as_bytes());
-        self.with(|r| {
+        self.with(|r, broken| {
+            if broken {
+                return None;
+            }
             r.clients
                 .iter()
                 .find(|c| util::ct_eq(c.token_sha256.as_bytes(), hash.as_bytes()))
@@ -155,5 +170,22 @@ mod tests {
         assert!(s.disabled());
         std::fs::remove_file(&p).unwrap();
         assert!(!s.disabled() && s.authenticate(token, 1).is_none());
+    }
+
+    #[test]
+    fn an_unreadable_registry_switches_everything_off_until_it_is_fixed() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("clients.json");
+        std::fs::write(&p, r#"{"disabled": false, "clients": []}"#).unwrap();
+        let s = StaticTokens::new(&p);
+        assert!(!s.disabled());
+        // A half-written file, with the same size and a new time: no static token, endpoint off.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        std::fs::write(&p, r#"{"disabled": fal"#).unwrap();
+        assert!(s.disabled());
+        assert!(s.authenticate("fbmcp_whatever", 1).is_none());
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        std::fs::write(&p, r#"{"disabled": false, "clients": []}"#).unwrap();
+        assert!(!s.disabled());
     }
 }

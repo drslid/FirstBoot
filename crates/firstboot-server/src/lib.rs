@@ -28,6 +28,9 @@ pub struct Config {
     /// Mark the cookie `Secure` even when the proxy does not say it is HTTPS.
     pub secure_cookies: bool,
     pub host: String,
+    /// Names and addresses a request may be addressed to, besides `host` and loopback.
+    /// Empty: any IP address is accepted (see [`api::HostPolicy`]).
+    pub allowed_hosts: Vec<String>,
 }
 
 pub fn validate_listen(addr: &SocketAddr) -> anyhow::Result<()> {
@@ -66,9 +69,10 @@ pub fn build_state(cfg: &Config) -> anyhow::Result<Arc<api::AppState>> {
         api::seed_demo_users(&auth);
     } else if let Some(dir) = &cfg.data_dir {
         let file = dir.join("setup-token");
+        // The secret never goes to the journal: only where it is kept.
         match auth.setup_token_file(&file, auth::unix_now())? {
-            Some(token) => eprintln!(
-                "firstboot-server: first run. Open the panel and enter this setup token (printed once, kept in {}):\n\n    {token}\n",
+            Some(_) => eprintln!(
+                "firstboot-server: first run. The setup token for the first owner is in {} (readable by this service's user and root).",
                 file.display()
             ),
             None if auth.needs_setup() => {
@@ -80,6 +84,15 @@ pub fn build_state(cfg: &Config) -> anyhow::Result<Arc<api::AppState>> {
     let mut state = api::AppState::new(auth, audit, backend, cfg.secure_cookies, cfg.demo);
     if let (false, Some(dir)) = (cfg.demo, &cfg.data_dir) {
         state = state.with_setup_token(dir.join("setup-token"));
+    }
+    // Demo data is made up, so the demo answers to any name unless told otherwise.
+    if !cfg.demo || !cfg.allowed_hosts.is_empty() {
+        if cfg.allowed_hosts.is_empty() {
+            eprintln!(
+                "firstboot-server: no --allowed-host given: any IP address is accepted as a Host, names only if they are --host. Give --allowed-host <vpn address> to restrict it."
+            );
+        }
+        state = state.with_host_policy(api::HostPolicy::new(&cfg.allowed_hosts, &cfg.host));
     }
     Ok(Arc::new(state))
 }

@@ -81,8 +81,10 @@ fn accepted_by(kind: Kind, s: &str) -> bool {
         Kind::Domain => v::domain(s).is_ok(),
         Kind::Image => v::image(s).is_ok(),
         Kind::Duration => v::duration(s).is_ok(),
+        Kind::DayDuration => v::day_duration(s).is_ok(),
         Kind::Label => v::label(s).is_ok(),
         Kind::Address => v::public_address(s).is_ok(),
+        Kind::Host => v::public_host(s).is_ok(),
         Kind::Component => v::component_name(s).is_ok(),
         Kind::Text(max) => v::text(s, max).is_ok(),
         Kind::Bool | Kind::Int(..) => false,
@@ -100,7 +102,7 @@ fn valid_args(tool: &str) -> Value {
         "deploy_app" => json!({"app":"shop","image":"nginx:1"}),
         "why_blocked" | "block_allow" | "block_deny" => json!({"domain":"example.org"}),
         "vpn_add" | "vpn_revoke" => json!({"name":"Phone"}),
-        "trust_add" | "ban_add" => json!({"address":"8.8.8.8"}),
+        "ban_add" => json!({"address":"8.8.8.8","for":"1d"}),
         "approval_status" => json!({"approval_id":"apr_AAAAAAAAAAAAAAAA"}),
         _ => json!({}),
     }
@@ -237,39 +239,44 @@ async fn hostile_values_never_reach_the_command_line() {
 }
 
 #[tokio::test]
-async fn free_text_travels_as_one_argument_and_never_as_a_flag() {
+async fn an_assistant_cannot_trust_an_address_and_can_only_ban_one_for_a_day() {
     let env = Env::start().await;
     let t = env.dcr_login(ALL, Role::Owner).await;
-    // `reason` is free text; the tool needs approval, so run it with a dry run to reach the command line.
-    for reason in [
-        "$(id)",
-        "a; b | c",
-        "../../etc/passwd",
-        "it's a \"quote\"",
-        "x --yes --force",
+    // `trust add` is not a tool any more.
+    let (v, is_err) = env
+        .call(&t.access, "trust_add", json!({"address":"8.8.8.8"}))
+        .await;
+    assert!(is_err && v["error"] == "unknown_tool", "{v}");
+    assert!(!env
+        .list_tools(&t.access)
+        .await
+        .iter()
+        .any(|x| x["name"] == "trust_add"));
+    // A ban is one address and always has a duration of at most 24 hours.
+    for args in [
+        json!({"address":"8.8.8.8"}),
+        json!({"address":"8.8.8.8","for":"2d"}),
+        json!({"address":"8.8.8.8","for":"25h"}),
+        json!({"address":"8.8.8.0/24","for":"1d"}),
+        json!({"address":"8.8.8.8/31","for":"1d"}),
+        json!({"address":"8.8.8.8","for":"1d","reason":"x"}),
     ] {
-        let (v, is_err) = env
-            .call(
-                &t.access,
-                "trust_add",
-                json!({"address":"8.8.8.8","reason":reason,"dry_run":true}),
-            )
-            .await;
-        assert!(!is_err, "{reason}: {v}");
-        let last = env.backend.calls().pop().unwrap();
-        let i = last.iter().position(|a| a == "--reason").unwrap();
-        assert_eq!(last[i + 1], reason, "one element, unchanged");
+        let (v, is_err) = env.call(&t.access, "ban_add", args.clone()).await;
+        assert!(is_err && v["error"] == "invalid_arguments", "{args}: {v}");
     }
-    for reason in ["--force", "-rf", "a\nb", &"x".repeat(201)] {
-        let (_, is_err) = env
-            .call(
-                &t.access,
-                "trust_add",
-                json!({"address":"8.8.8.8","reason":reason,"dry_run":true}),
-            )
-            .await;
-        assert!(is_err, "{reason:?}");
-    }
+    assert!(env.backend.calls().is_empty());
+    let (_, is_err) = env
+        .call(
+            &t.access,
+            "ban_add",
+            json!({"address":"8.8.8.8/32","for":"12h","dry_run":true}),
+        )
+        .await;
+    assert!(!is_err);
+    assert_eq!(
+        env.backend.calls().pop().unwrap(),
+        ["ban", "add", "8.8.8.8", "--for", "12h", "--dry-run"]
+    );
 }
 
 #[tokio::test]

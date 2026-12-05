@@ -767,6 +767,7 @@ name = "firstboot-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -803,6 +804,7 @@ dependencies = [
  "hmac 0.12.1",
  "http",
  "http-body-util",
+ "libc",
  "regex",
  "reqwest",
  "rmcp",
