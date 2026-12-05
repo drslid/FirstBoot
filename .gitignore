@@ -1,0 +1,9 @@
+# Everything used to design FirstBoot but not needed to run it lives in _studio/ and is never published.
+/_studio/
+/target/
+*.log
+.env
+*.key
+*.pem
+.DS_Store
+/.sandbox/

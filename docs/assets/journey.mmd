@@ -1,0 +1,63 @@
+flowchart TD
+  classDef you fill:#E3F4EA,stroke:#097A49,color:#0F1713
+  classDef wait fill:#FFF1D6,stroke:#8A5A00,color:#0F1713
+  classDef auto fill:#F4F7F5,stroke:#B9C6BE,color:#3E4D44
+  classDef opt fill:#E6F3F9,stroke:#0A6E96,color:#0F1713,stroke-dasharray:5 3
+
+  run(["One command on the VPS"]):::you --> pre["Preflight: OS, virtualisation, RAM, disk, IPv4"]:::auto
+  pre --> plan["Before you start: WireGuard app and SSH key ready, confirm the plan"]:::you
+
+  subgraph base["1 · Secure the base"]
+    direction TB
+    b1["Session and baseline: tmux, zram, slimming, security updates"]:::auto
+    b2["Admin user: paste an SSH public key or a GitHub name"]:::you
+    b3["SSH hardening: log in again from a second terminal"]:::wait
+    b4["Firewall and kernel, with an automatic undo"]:::auto
+    b5["Trusted addresses: keep your address trusted, and for how long"]:::you
+    b6["CrowdSec: shared blocklist and bans"]:::auto
+    b1 --> b2 --> b3 --> b4 --> b5 --> b6
+  end
+
+  subgraph access["2 · Private access"]
+    direction TB
+    v1["WireGuard: scan the QR code with your phone"]:::wait
+    v2["Ad blocking for your devices"]:::auto
+    v1 --> v2
+  end
+
+  subgraph apps["3 · Apps and names"]
+    direction TB
+    k1["Kiri engine and nginx"]:::auto
+    d0{"Do you have a domain?"}:::you
+    d1["Yes: add 2 records at your DNS provider, FirstBoot checks them"]:::wait
+    d2["No: sign up at deSEC, paste a token"]:::wait
+    d3["Later: a test name on sslip.io"]:::opt
+    k1 --> d0
+    d0 --> d1
+    d0 --> d2
+    d0 --> d3
+  end
+
+  subgraph panel["4 · Panel and extras"]
+    direction TB
+    p1["Open the panel over the VPN: password and TOTP"]:::wait
+    p2["AI assistants through MCP"]:::opt
+    p3["Backups: SFTP, Cloudflare R2, Google Drive"]:::opt
+    p4["Alerts: Web Push, e-mail, outside heartbeat"]:::opt
+    p5["Security check and score"]:::auto
+    p6["SSH through the VPN only"]:::opt
+    p1 --> p2 --> p3 --> p4 --> p5 --> p6
+  end
+
+  plan --> b1
+  b6 --> v1
+  v2 --> k1
+  d1 --> p1
+  d2 --> p1
+  d3 --> p1
+  p6 --> done(["Receipt and recovery sheet, then deploy your first app"]):::you
+
+  style base fill:none,stroke:#8FA398
+  style access fill:none,stroke:#8FA398
+  style apps fill:none,stroke:#8FA398
+  style panel fill:none,stroke:#8FA398

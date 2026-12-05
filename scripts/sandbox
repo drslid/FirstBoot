@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# FirstBoot test sandbox: a throwaway Ubuntu/Debian "VPS" in Docker with systemd as PID 1.
+# Usage: scripts/sandbox <command> [target]
+#   up | down | reset | ssh | exec | push | install | kill-step | logs | status
+# Targets: ubuntu-24 (default), ubuntu-22, debian-12, alpine.
+#
+# Environment:
+#   FB_SANDBOX_PREFIX     container and image name prefix (default firstboot-sandbox); use your own when several people test at once
+#   FB_SANDBOX_PORT_BASE  first SSH port on 127.0.0.1 (default 2222); targets use base, base+1, ...
+#   FIRSTBOOT_BIN         the firstboot binary that `push` and `install` copy in (default target/debug/firstboot)
+#
+# A privileged container shares the host kernel: FirstBoot runs here with FIRSTBOOT_SANDBOX=1, which makes it report
+# host-wide settings (sysctl, kernel modules) instead of writing them. Nothing is published on a public address.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CTX="$HERE/tests/sandbox"
+PREFIX="${FB_SANDBOX_PREFIX:-firstboot-sandbox}"
+BASE="${FB_SANDBOX_PORT_BASE:-2222}"
+KEYS="$HERE/.sandbox/keys"
+CMD="${1:-help}"
+TARGET="${2:-ubuntu-24}"
+NAME="$PREFIX-$TARGET"
+BIN="${FIRSTBOOT_BIN:-${CARGO_TARGET_DIR:-$HERE/target}/debug/firstboot}"
+
+case "$TARGET" in
+  ubuntu-24) FILE=ubuntu.Dockerfile; ARGS=(--build-arg VERSION=24.04); USER_NAME=ubuntu; PORT=$((BASE));   SYSTEMD=1 ;;
+  ubuntu-22) FILE=ubuntu.Dockerfile; ARGS=(--build-arg VERSION=22.04); USER_NAME=ubuntu; PORT=$((BASE+1)); SYSTEMD=1 ;;
+  debian-12) FILE=debian.Dockerfile; ARGS=(--build-arg VERSION=12);    USER_NAME=debian; PORT=$((BASE+2)); SYSTEMD=1 ;;
+  alpine)    FILE=alpine.Dockerfile; ARGS=();                          USER_NAME=alpine; PORT=$((BASE+3)); SYSTEMD=0 ;;
+  *) echo "unknown target: $TARGET (ubuntu-24, ubuntu-22, debian-12, alpine)" >&2; exit 2 ;;
+esac
+
+ssh_cmd() {
+  ssh -i "$KEYS/id_ed25519" -p "$PORT" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no \
+      -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "$USER_NAME@127.0.0.1" "$@"
+}
+
+wait_ssh() {
+  for _ in $(seq 1 90); do ssh_cmd true 2>/dev/null && return 0; sleep 1; done
+  echo "SSH did not come up on 127.0.0.1:$PORT" >&2; return 1
+}
+
+need_bin() { [ -x "$BIN" ] || { echo "no binary at $BIN (cargo build -p firstboot-cli first, or set FIRSTBOOT_BIN)" >&2; exit 2; }; }
+
+case "$CMD" in
+  up)
+    mkdir -p "$KEYS"
+    [ -f "$KEYS/id_ed25519" ] || ssh-keygen -q -t ed25519 -N '' -C firstboot-sandbox -f "$KEYS/id_ed25519"
+    docker build -q -f "$CTX/$FILE" "${ARGS[@]}" -t "$PREFIX:$TARGET" "$CTX" >/dev/null
+    docker rm -f "$NAME" >/dev/null 2>&1 || true
+    if [ "$SYSTEMD" = 1 ]; then
+      # --userns=host is needed when the Docker daemon remaps user namespaces; harmless otherwise
+      docker run -d --name "$NAME" --hostname "firstboot-$TARGET" --privileged --userns=host --cgroupns=host \
+        -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /run/lock \
+        -p "127.0.0.1:$PORT:22" "$PREFIX:$TARGET" >/dev/null
+    else
+      docker run -d --name "$NAME" --hostname "firstboot-$TARGET" -p "127.0.0.1:$PORT:22" "$PREFIX:$TARGET" >/dev/null
+    fi
+    docker exec -i -u 0 "$NAME" sh -c "cat > /home/$USER_NAME/.ssh/authorized_keys && chown $USER_NAME:$USER_NAME /home/$USER_NAME/.ssh/authorized_keys && chmod 600 /home/$USER_NAME/.ssh/authorized_keys" < "$KEYS/id_ed25519.pub"
+    wait_ssh
+    echo "[ OK ] $TARGET is up. Shell: scripts/sandbox ssh $TARGET   (127.0.0.1:$PORT, user $USER_NAME, container $NAME)"
+    ;;
+  ssh)       ssh_cmd -t "${@:3}" ;;
+  exec)      docker exec -u 0 "$NAME" "${@:3}" ;;
+  push)      need_bin; docker cp "$BIN" "$NAME:/usr/local/bin/firstboot"; docker exec -u 0 "$NAME" chmod 755 /usr/local/bin/firstboot; echo "[ OK ] firstboot pushed to $NAME" ;;
+  install)   # push the binary, then run the real installer as the sandbox user
+    "$0" push "$TARGET"; ssh_cmd "FIRSTBOOT_SANDBOX=1 sudo -E firstboot setup ${*:3}" ;;
+  kill-step) docker restart -t 0 "$NAME" >/dev/null && wait_ssh && echo "[ OK ] $TARGET was killed and restarted" ;;
+  logs)      docker logs "$NAME" ;;
+  status)    docker exec "$NAME" systemctl is-system-running ;;
+  reset)     "$0" down "$TARGET"; "$0" up "$TARGET" ;;
+  down)      docker rm -f "$NAME" >/dev/null 2>&1 || true; echo "[ OK ] $TARGET removed" ;;
+  help|*)    sed -n '2,15p' "$0" ;;
+esac

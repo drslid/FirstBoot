@@ -1,0 +1,15 @@
+[package]
+name = "firstboot-steps"
+description = "The steps of the FirstBoot journey (preflight, SSH, firewall, CrowdSec, WireGuard, ...)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+firstboot-core = { path = "../firstboot-core" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

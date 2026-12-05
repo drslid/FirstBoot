@@ -1,0 +1,17 @@
+[package]
+name = "firstboot-cli"
+description = "The `firstboot` command"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "firstboot"
+path = "src/main.rs"
+
+[dependencies]
+firstboot-core = { path = "../firstboot-core" }
+firstboot-steps = { path = "../firstboot-steps" }
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
