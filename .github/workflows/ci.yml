@@ -29,7 +29,6 @@ jobs:
 
   web:
     runs-on: ubuntu-latest
-    if: hashFiles('web/package.json') != ''
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4

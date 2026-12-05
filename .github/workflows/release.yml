@@ -26,15 +26,12 @@ jobs:
           targets: ${{ matrix.target }}
       - run: sudo apt-get update && sudo apt-get install -y musl-tools
       - uses: pnpm/action-setup@v4
-        if: hashFiles('web/package.json') != ''
         with:
           package_json_file: web/package.json
       - uses: actions/setup-node@v4
-        if: hashFiles('web/package.json') != ''
         with:
           node-version: 22
       - run: pnpm --dir web install --frozen-lockfile && pnpm --dir web build
-        if: hashFiles('web/package.json') != ''
       - run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Package
         run: |
